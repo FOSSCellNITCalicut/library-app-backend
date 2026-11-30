@@ -49,6 +49,11 @@ async def init(url: str, enabled: bool = True) -> None:
         _client = None
 
 
+def get_client() -> aioredis.Redis | None:
+    """Live Redis client for other core modules (rate limiting), or None."""
+    return _client
+
+
 async def close() -> None:
     global _client
     if _client is not None:
