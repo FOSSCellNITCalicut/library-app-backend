@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     MAX_KOHA_LOGIN_RETRIES: int = 3
     KOHA_LOGIN_TIMEOUT_SECONDS: float = 10.0
 
+    # Login rate limiting -- fixed window per IP, brute-force protection
+    LOGIN_RATE_LIMIT_ATTEMPTS: int = 3
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 60
+
     ITEMS_PER_PAGE: int = 500
 
     # Seed Data

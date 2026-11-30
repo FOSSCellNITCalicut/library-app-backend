@@ -289,7 +289,7 @@ Request → Extract token from Authorization header (Bearer scheme)
 | **Refresh token theft** | Rotation on every use. Reuse detection invalidates all sessions for the user. Stored in OS Keychain/Keystore on mobile. |
 | **CGISESSID leakage** | Never transmitted to the mobile client. Stored server-side only. Exchanged only between backend and Koha over internal network. |
 | **Password interception** | All API calls over HTTPS. Passwords never logged, never returned in responses. |
-| **Brute force login** | Rate limiting on `/login` — 5 attempts per minute per IP address. |
+| **Brute force login** | Rate limiting on `/login` and `/auth/google/login` — 3 attempts per minute per IP address (fixed window). Returns `429` with a `Retry-After` header. Backed by Redis so the limit holds across workers, with an in-process fallback when Redis is unavailable; fails open if the store errors so an outage never locks everyone out of login. |
 | **JWT secret compromise** | Loaded from environment variable (not hardcoded). Rotatable. Use separate secrets for development/staging/production. |
 | **Algorithm confusion attack** | Backend explicitly pins the signing algorithm to HS256. Rejects tokens with `alg: "none"` or asymmetric algorithms. |
 | **Stored credential compromise** | Encrypted with AES-GCM using a server-side key from environment. Decrypted only in-memory for re-authentication. Database access alone is insufficient to recover plaintext passwords. |
