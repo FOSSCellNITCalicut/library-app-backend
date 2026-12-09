@@ -1,4 +1,7 @@
+import asyncio
 import logging
+import time
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -16,17 +19,126 @@ class KohaServerError(KohaError):
     """Raised when Koha returns a 5xx response."""
 
 
+def default_token_url(base_url: str) -> str:
+    """`<origin of KOHA_BASE_URL>/api/v1/oauth/token`.
+
+    KOHA_BASE_URL is the public namespace, e.g.
+    `https://opac.example.org/api/v1/public`, while Koha's OAuth2 token
+    endpoint lives at `https://opac.example.org/api/v1/oauth/token`.
+    """
+    parts = urlsplit(base_url)
+    return urlunsplit((parts.scheme, parts.netloc, "/api/v1/oauth/token", "", ""))
+
+
 class KohaClient:
     def __init__(self):
         self.base_url = settings.KOHA_BASE_URL
+        self.token_url = settings.KOHA_OAUTH_TOKEN_URL or default_token_url(
+            settings.KOHA_BASE_URL
+        )
 
         self.client = httpx.AsyncClient(
             base_url=settings.KOHA_BASE_URL,
             timeout=30,
         )
 
+        # OAuth2 client-credentials token cache (Koha issues 1-hour tokens).
+        self._access_token: str | None = None
+        self._expires_at: float = 0.0
+        self._token_lock = asyncio.Lock()
+
     async def aclose(self) -> None:
         await self.client.aclose()
+
+    # ------------------------------------------------------------------
+    # OAuth2 (client credentials grant)
+    # ------------------------------------------------------------------
+    @property
+    def oauth_configured(self) -> bool:
+        return bool(
+            settings.KOHA_OAUTH_CLIENT_ID and settings.KOHA_OAUTH_CLIENT_SECRET
+        )
+
+    async def _get_access_token(self) -> str | None:
+        """Return a valid access token, fetching a new one if needed.
+
+        Returns None when no client id/secret is configured (anonymous access
+        still works as long as Koha's RESTPublicAnonymousRequests is enabled).
+        Failures never raise: the caller falls back to the last known token, or
+        to no auth header at all.
+        """
+        if not self.oauth_configured:
+            return None
+
+        skew = settings.KOHA_OAUTH_CLOCK_SKEW_SECONDS
+        if self._access_token and time.monotonic() < self._expires_at - skew:
+            return self._access_token
+
+        async with self._token_lock:
+            now = time.monotonic()
+            # Another coroutine may have refreshed while we waited on the lock.
+            if self._access_token and now < self._expires_at - skew:
+                return self._access_token
+
+            try:
+                response = await self.client.post(
+                    self.token_url,
+                    data={
+                        "grant_type": "client_credentials",
+                        "client_id": settings.KOHA_OAUTH_CLIENT_ID,
+                        "client_secret": settings.KOHA_OAUTH_CLIENT_SECRET,
+                    },
+                    timeout=settings.KOHA_OAUTH_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                payload = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning(
+                    "Could not fetch a Koha OAuth2 access token from %s: %s",
+                    self.token_url,
+                    exc,
+                )
+                return self._access_token
+
+            token = payload.get("access_token")
+            if not token:
+                logger.warning(
+                    "Koha OAuth2 token response contained no access_token: %s",
+                    sorted(payload),
+                )
+                return self._access_token
+
+            self._access_token = token
+            self._expires_at = now + float(payload.get("expires_in", 3600))
+            return token
+
+    def _invalidate_token(self) -> None:
+        self._access_token = None
+        self._expires_at = 0.0
+
+    async def _get(self, path: str, **kwargs) -> httpx.Response:
+        """GET with a Bearer token attached, retrying once on 401.
+
+        A 401 means Koha rejected our token (expired, revoked or the API key
+        was regenerated), so drop the cached token and ask for a fresh one.
+        """
+        headers = dict(kwargs.pop("headers", None) or {})
+
+        token = await self._get_access_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        response = await self.client.get(path, headers=headers, **kwargs)
+
+        if response.status_code == 401 and token:
+            logger.info("Koha rejected the OAuth2 token (401); refreshing %s", path)
+            self._invalidate_token()
+            token = await self._get_access_token()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+                response = await self.client.get(path, headers=headers, **kwargs)
+
+        return response
 
     async def get_items(self, page: int):
         """
@@ -36,7 +148,7 @@ class KohaClient:
         Raises httpx.HTTPStatusError on other non-2xx responses.
         """
         try:
-            response = await self.client.get(
+            response = await self._get(
                 "/items",
                 params={
                     "_page": page,
@@ -44,11 +156,11 @@ class KohaClient:
                 },
             )
             response.raise_for_status()
-        
+
         except httpx.HTTPStatusError as e:
             if e.response.status_code >= 500:
                 raise KohaServerError(f"Koha /items returned {e.response.status_code} on page {page}") from e
-            
+
             raise
 
         return response.json()
@@ -59,16 +171,16 @@ class KohaClient:
         live availability status instead of cached status from database.
         """
         try:
-            response = await self.client.get(
+            response = await self._get(
                 f"/biblios/{biblio_id}/items",
                 timeout=settings.KOHA_AVAILABILITY_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
-        
+
         except httpx.TimeoutException:
             logger.warning("Timeout fetching live availability for biblio_id=%s", biblio_id)
             return None
-        
+
         except httpx.HTTPStatusError as e:
             logger.warning(
                 "HTTP %s fetching live availability for biblio_id=%s",
@@ -85,12 +197,12 @@ class KohaClient:
         to a dict before being stored in the database.
         """
         try:
-            response = await self.client.get(
+            response = await self._get(
                 f"/biblios/{biblio_id}",
                 headers={"Accept": "application/marc-in-json"},
             )
             response.raise_for_status()
-        
+
         except httpx.HTTPStatusError as e:
             logger.warning(
                 "HTTP %s fetching metadata for biblio_id=%s",

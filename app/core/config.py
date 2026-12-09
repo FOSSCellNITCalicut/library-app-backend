@@ -8,6 +8,18 @@ class Settings(BaseSettings):
     KOHA_USERNAME: str | None = None
     KOHA_PASSWORD: str | None = None
 
+    # OAuth2 client credentials for the Koha REST API (client_id/secret pair
+    # generated in the staff client: patron -> More -> Manage API keys).
+    # Required once Koha disables anonymous access to the public routes
+    # (RESTPublicAnonymousRequests = Disable).
+    KOHA_OAUTH_CLIENT_ID: str | None = None
+    KOHA_OAUTH_CLIENT_SECRET: str | None = None
+    # Defaults to <origin of KOHA_BASE_URL>/api/v1/oauth/token when empty.
+    KOHA_OAUTH_TOKEN_URL: str = ""
+    KOHA_OAUTH_TIMEOUT_SECONDS: float = 10.0
+    # Refresh the access token this many seconds before Koha expires it.
+    KOHA_OAUTH_CLOCK_SKEW_SECONDS: int = 60
+
     # Auth / JWT
     JWT_SECRET_KEY: str  # required -- set in .env, never hardcode
     JWT_ALGORITHM: str = "HS256"
