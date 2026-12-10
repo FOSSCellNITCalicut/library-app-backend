@@ -17,6 +17,8 @@ from app.core.config import settings
 from app.domains.auth.account_parser import (
     AccountPageData,
     HoldFormData,
+    extract_csrf_token,
+    is_login_page,
     parse_account_page,
     parse_charges_page,
     parse_hold_form,
@@ -50,17 +52,58 @@ class KohaSessionExpired(Exception):
     """
 
 
+def _login_payload(roll_no: str, password: str, csrf_token: str | None) -> dict[str, str]:
+    """
+    Build the form fields Koha's OPAC login accepts.
+
+    Koha renamed the fields in 24.05 (`userid` -> `login_userid`, `password`
+    -> `login_password`) and 25.11 introduced `login_op=cud-login`, which
+    C4::Auth requires before it stops blanking the credentials out of the
+    query before authentication. `op=cud-login` is sent as well because
+    24.05/24.11 read that name instead. Both spellings go out so one build
+    works against old and new OPACs -- Koha ignores the fields it doesn't
+    know.
+
+    `koha_login_context=opac` is what makes Koha answer a successful login
+    with a 303 Post/Redirect/Get instead of re-rendering the account page
+    with a 200, which is how login success is detected.
+
+    The CSRF token is only included when the page provided one; older OPACs
+    have no token and reject unknown fields only in the sense of ignoring
+    them.
+    """
+    payload = {
+        # Koha >= 24.05
+        "login_userid": roll_no,
+        "login_password": password,
+        # Koha <= 23.11
+        "userid": roll_no,
+        "password": password,
+        # 25.11+ (login_op) and 24.05/24.11 (op) guard the credentials
+        "login_op": "cud-login",
+        "op": "cud-login",
+        "koha_login_context": "opac",
+    }
+    if csrf_token:
+        payload["csrf_token"] = csrf_token
+    return payload
+
+
 async def _koha_login(roll_no: str, password: str) -> tuple[str, AccountPageData]:
     """
     POST credentials to Koha's OPAC login form.
 
-    Koha returns HTTP 302 on success (redirect to account page) and HTTP 200
-    on failure (renders the login form again). This is a web-app convention,
-    not a REST convention.
+    Koha returns HTTP 303 on success (Post/Redirect/Get back to the account
+    page) and HTTP 200 on failure (renders the login form again). This is a
+    web-app convention, not a REST convention.
+
+    The form is fetched first because Koha >= 24.05 requires a session-bound
+    CSRF token on the POST: without it Koha answers 403 before ever looking
+    at the credentials.
 
     Retries up to MAX_KOHA_LOGIN_RETRIES times on transient failures only:
-    connection errors, timeouts, and 5xx responses. A 200 (wrong credentials)
-    is a definitive answer and is never retried.
+    connection errors, timeouts, an unaccepted CSRF token, and 5xx responses.
+    A 200 (wrong credentials) is a definitive answer and is never retried.
 
     Returns (cgisessid, AccountPageData).
     Raises KohaAuthError on invalid credentials.
@@ -73,38 +116,60 @@ async def _koha_login(roll_no: str, password: str) -> tuple[str, AccountPageData
             async with httpx.AsyncClient(
                 follow_redirects=False, timeout=settings.KOHA_LOGIN_TIMEOUT_SECONDS
             ) as client:
-                response = await client.post(
-                    _KOHA_LOGIN_URL,
-                    data={
-                        "userid": roll_no,
-                        "password": password,
-                        "koha_login_context": "opac",
-                    },
-                )
+                form = await client.get(_KOHA_LOGIN_URL)
+                payload = _login_payload(roll_no, password, extract_csrf_token(form.text))
+                response = await client.post(_KOHA_LOGIN_URL, data=payload)
 
-            if response.status_code == 200:
-                raise KohaAuthError("Invalid credentials")
+                if response.status_code == 403:
+                    # Koha rejected the CSRF token (expired, or issued for a
+                    # different session). Refresh session + token once and try
+                    # again before treating it as a failure.
+                    logger.info(
+                        "Koha refused the login CSRF token for %s; retrying with a fresh one",
+                        roll_no,
+                    )
+                    form = await client.get(_KOHA_LOGIN_URL)
+                    payload = _login_payload(roll_no, password, extract_csrf_token(form.text))
+                    response = await client.post(_KOHA_LOGIN_URL, data=payload)
 
-            if response.status_code >= 500:
-                raise httpx.HTTPStatusError(
-                    f"Koha server error: {response.status_code}",
-                    request=response.request,
-                    response=response,
-                )
+                status_code = response.status_code
+                served_login_form = is_login_page(response.text)
 
-            cgisessid = response.cookies.get("CGISESSID")
-            if not cgisessid:
-                logger.error(
-                    "Koha login for %s returned %s but no CGISESSID cookie",
-                    roll_no, response.status_code,
+                if served_login_form and status_code in (200, 401):
+                    raise KohaAuthError("Invalid credentials")
+
+                succeeded = status_code in (301, 302, 303, 307, 308) or (
+                    status_code == 200 and not served_login_form
                 )
-                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha session error")
+                if not succeeded:
+                    raise httpx.HTTPStatusError(
+                        f"Koha server error: {status_code}",
+                        request=response.request,
+                        response=response,
+                    )
+
+                cgisessid = response.cookies.get("CGISESSID") or client.cookies.get("CGISESSID")
+                if not cgisessid:
+                    logger.error(
+                        "Koha login for %s returned %s but no CGISESSID cookie",
+                        roll_no, status_code,
+                    )
+                    raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha session error")
 
             async with httpx.AsyncClient(timeout=10) as client:
                 account_response = await client.get(
                     _KOHA_LOGIN_URL,
                     cookies={"CGISESSID": cgisessid},
                 )
+            if is_login_page(account_response.text):
+                # Credentials were accepted but the session did not stick --
+                # storing it would silently break every later Koha call.
+                logger.error(
+                    "Koha login for %s succeeded but the session was rejected on the account page",
+                    roll_no,
+                )
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha session error")
+
             account_data = parse_account_page(account_response.text, roll_no)
             return cgisessid, account_data
 
@@ -141,7 +206,7 @@ async def fetch_and_parse_account_page(cgisessid: str, roll_no: str) -> AccountP
                 _KOHA_LOGIN_URL,
                 cookies={"CGISESSID": cgisessid},
             )
-        if 'id="userid"' in response.text:
+        if is_login_page(response.text):
             raise KohaSessionExpired()
         return parse_account_page(response.text, roll_no)
     except KohaSessionExpired:
@@ -170,7 +235,7 @@ async def fetch_and_parse_charges_page(cgisessid: str, roll_no: str) -> AccountP
                 _KOHA_CHARGES_URL,
                 cookies={"CGISESSID": cgisessid},
             )
-        if 'id="userid"' in response.text:
+        if is_login_page(response.text):
             raise KohaSessionExpired()
         return parse_charges_page(response.text, roll_no)
     except KohaSessionExpired:
@@ -201,7 +266,7 @@ async def fetch_and_parse_hold_form(cgisessid: str, roll_no: str, biblio_id: int
             params={"biblionumber": biblio_id},
             cookies={"CGISESSID": cgisessid},
         )
-    if 'id="userid"' in response.text:
+    if is_login_page(response.text):
         raise KohaSessionExpired()
     return parse_hold_form(response.text, roll_no, biblio_id)
 
@@ -261,7 +326,7 @@ async def place_hold(cgisessid: str, roll_no: str, biblio_id: int, branch_code: 
             cookies={"CGISESSID": cgisessid},
         )
 
-    if response.status_code == 200 and 'id="userid"' in response.text:
+    if response.status_code == 200 and is_login_page(response.text):
         raise KohaSessionExpired()
 
     location = response.headers.get("location", "")
@@ -319,7 +384,7 @@ async def cancel_hold(cgisessid: str, roll_no: str, reserve_id: str) -> tuple[bo
             cookies={"CGISESSID": cgisessid},
         )
 
-    if response.status_code == 200 and 'id="userid"' in response.text:
+    if response.status_code == 200 and is_login_page(response.text):
         raise KohaSessionExpired()
 
     location = response.headers.get("location", "")
@@ -370,7 +435,7 @@ async def renew_book(cgisessid: str, roll_no: str, issue_id: int) -> tuple[bool,
             cookies={"CGISESSID": cgisessid},
         )
 
-    if response.status_code == 200 and 'id="userid"' in response.text:
+    if response.status_code == 200 and is_login_page(response.text):
         raise KohaSessionExpired()
 
     location = response.headers.get("location", "")
