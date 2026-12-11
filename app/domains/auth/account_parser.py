@@ -75,6 +75,42 @@ class HoldFormData:
         return bool(self.branches) and (bool(self.csrf_token) or self.legacy_form)
 
 
+def extract_csrf_token(html: str) -> Optional[str]:
+    """
+    Pull the CSRF token Koha embeds in an OPAC page.
+
+    Koha >= 24.05 rejects state-changing OPAC POSTs -- including the login
+    POST -- unless the token from that same session is echoed back, and the
+    token is bound to the CGISESSID that fetched it, so callers must read it
+    with the session that will submit the form. Returns None when the page
+    carries no token (older OPACs), in which case the field is simply omitted.
+    """
+    soup = BeautifulSoup(html, "lxml")
+
+    tag = soup.find("input", attrs={"name": "csrf_token"})
+    if tag and tag.get("value"):
+        return tag["value"].strip()
+
+    # Some OPAC pages expose the token as a meta tag instead of a form field.
+    meta = soup.find("meta", attrs={"name": "csrf-token"})
+    if meta and meta.get("content"):
+        return meta["content"].strip()
+
+    return None
+
+
+def is_login_page(html: str) -> bool:
+    """
+    True when Koha served its OPAC login form instead of the requested page.
+
+    The login form is identified by the card-number input (id="userid"); the
+    authenticated opac-user.pl markup has no element with that id, so this
+    doubles as a stale-session detector.
+    """
+    soup = BeautifulSoup(html, "lxml")
+    return soup.find(attrs={"id": "userid"}) is not None
+
+
 def parse_charges_page(html: str, roll_no: str) -> AccountPageData:
     """
     Parse the Koha OPAC charges page (opac-account.pl).
