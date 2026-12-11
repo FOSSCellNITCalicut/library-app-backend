@@ -43,6 +43,7 @@ Required/important variables (all read from `.env` by `app/core/config.py`):
 | `KOHA_BASE_URL` | Koha public API base | Defaults to NITC OPAC |
 | `KOHA_OPAC_URL` | Koha OPAC base (CGI auth) | Defaults to NITC OPAC |
 | `KOHA_USERNAME` / `KOHA_PASSWORD` | Koha sync credentials | Needed by the sync workers |
+| `KOHA_OAUTH_CLIENT_ID` / `KOHA_OAUTH_CLIENT_SECRET` | Koha REST API client credentials | Needed once Koha requires auth on `/api/v1/public/*` (`RESTPublicAnonymousRequests` = Disable); token is fetched from `/api/v1/oauth/token` and cached for its 1h lifetime |
 | `GOOGLE_BOOKS_API_KEYS` | Comma-separated Google Books keys | For cover/description enrichment |
 | `CACHE_ENABLED` | Enable Redis caching | `True`/`False` |
 | `REDIS_URL` | Redis DSN | `redis://localhost:6379/0` locally, `redis://library-redis:6379/0` in Docker |
