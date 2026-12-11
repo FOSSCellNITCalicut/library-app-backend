@@ -29,11 +29,9 @@ class FineHistoryItem:
 @dataclass
 class HoldItem:
     """
-    One row from the patron's "Holds" tab on opac-user.pl, plus the csrf_token
-    scoped to that specific row's cancel form -- Koha generates a fresh token
-    per form (Koha.GenerateCSRF), not one shared per page, so it has to be
-    read out of the same <form> as the matching reserve_id rather than reused
-    across rows.
+    One row from the patron's "Holds" tab on opac-user.pl, plus the CSRF token
+    scoped to that row when the Koha version provides one. Legacy OPAC forms
+    use the authenticated session without a CSRF field.
     """
     reserve_id: str
     biblio_id: int
@@ -41,12 +39,14 @@ class HoldItem:
     branch: str = ""
     status: str = ""
     csrf_token: Optional[str] = None
+    legacy_form: bool = False
 
 
 @dataclass
 class AccountPageData:
     name: str
     email: Optional[str] = None
+    koha_patron_id: Optional[str] = None
     loan_count: int = 0
     loan_limit: int = 0
     checked_out_books: list[CheckedOutBook] = field(default_factory=list)
@@ -68,10 +68,11 @@ class HoldFormData:
     csrf_token: Optional[str] = None
     branches: list[PickupBranch] = field(default_factory=list)
     unavailable_reason: Optional[str] = None
+    legacy_form: bool = False
 
     @property
     def holdable(self) -> bool:
-        return bool(self.csrf_token) and bool(self.branches)
+        return bool(self.branches) and (bool(self.csrf_token) or self.legacy_form)
 
 
 def parse_charges_page(html: str, roll_no: str) -> AccountPageData:
@@ -100,6 +101,7 @@ def parse_account_page(html: str, roll_no: str) -> AccountPageData:
 
     name = _parse_name(soup, roll_no)
     email = _parse_email(soup, roll_no)
+    koha_patron_id = _parse_koha_patron_id(soup)
     loan_count, loan_limit = _parse_loan_summary(soup, roll_no)
     checked_out_books = _parse_checked_out_books(soup, roll_no)
     outstanding_fine = _parse_outstanding_fine(soup, roll_no)
@@ -110,6 +112,7 @@ def parse_account_page(html: str, roll_no: str) -> AccountPageData:
     return AccountPageData(
         name=name,
         email=email,
+        koha_patron_id=koha_patron_id,
         loan_count=loan_count,
         loan_limit=loan_limit,
         checked_out_books=checked_out_books,
@@ -118,6 +121,15 @@ def parse_account_page(html: str, roll_no: str) -> AccountPageData:
         holds=holds,
         renewal_csrf_token=renewal_csrf_token,
     )
+
+
+def _parse_koha_patron_id(soup: BeautifulSoup) -> Optional[str]:
+    """Read the borrower ID from OPAC renewal forms for legacy Koha renewals."""
+    for form in soup.find_all("form", attrs={"action": re.compile(r"opac-renew\.pl", re.I)}):
+        tag = form.find("input", attrs={"name": "borrowernumber"})
+        if tag and tag.get("value"):
+            return tag.get("value").strip()
+    return None
 
 
 def _parse_name(soup: BeautifulSoup, roll_no: str) -> str:
@@ -498,7 +510,7 @@ def _parse_fine_history(soup: BeautifulSoup, roll_no: str) -> list[FineHistoryIt
 
 
 def _parse_renewal_csrf_token(soup: BeautifulSoup, roll_no: str) -> Optional[str]:
-    """Extract the CSRF token from the renewal form (id="renewall") on opac-user.pl."""
+    """Extract the renewal CSRF token when the OPAC version supplies one."""
     renew_form = soup.find("form", id="renewall")
     if renew_form is None:
         renew_form = soup.find("form", attrs={"action": re.compile(r"opac-renew", re.I)})
@@ -541,6 +553,11 @@ def _parse_holds(soup: BeautifulSoup, roll_no: str) -> list[HoldItem]:
 
         token_tag = form.find("input", attrs={"name": "csrf_token"})
         csrf_token = token_tag.get("value") if token_tag else None
+        legacy_form = bool(
+            not csrf_token
+            and form.get("action")
+            and "opac-modrequest.pl" in form.get("action", "")
+        )
 
         title = ""
         branch = ""
@@ -564,6 +581,7 @@ def _parse_holds(soup: BeautifulSoup, roll_no: str) -> list[HoldItem]:
             branch=branch,
             status=status,
             csrf_token=csrf_token,
+            legacy_form=legacy_form,
         ))
 
     # Not a warning -- most patrons have zero active holds most of the time,
@@ -592,14 +610,20 @@ def parse_hold_form(html: str, roll_no: str, biblio_id: int) -> HoldFormData:
     """
     Parse Koha's opac-reserve.pl "place a hold" form (GET response).
 
-    Extracts the csrf_token hidden input (required on the confirm POST) and
-    the pickup-branch <select> options.
+    Extracts a CSRF token for modern OPAC forms, or detects the legacy native
+    reserve form, and reads pickup-branch options.
     """
     soup = BeautifulSoup(html, "lxml")
 
     token_tag = soup.find("input", attrs={"name": "csrf_token"})
     csrf_token = token_tag.get("value") if token_tag else None
-    if not csrf_token:
+    reserve_form = soup.find("form", attrs={"action": re.compile(r"opac-reserve\.pl", re.I)})
+    legacy_form = bool(
+        not csrf_token
+        and reserve_form
+        and reserve_form.find("input", attrs={"name": "place_reserve"})
+    )
+    if not csrf_token and not legacy_form:
         logger.warning(
             "Expected hold form element 'csrf_token' missing for roll_no=%s biblio_id=%s",
             roll_no, biblio_id,
@@ -628,7 +652,12 @@ def parse_hold_form(html: str, roll_no: str, biblio_id: int) -> HoldFormData:
         )
 
     unavailable_reason: Optional[str] = None
-    if not csrf_token or not branches:
+    if (not csrf_token and not legacy_form) or not branches:
         unavailable_reason = _extract_hold_unavailable_reason(soup)
 
-    return HoldFormData(csrf_token=csrf_token, branches=branches, unavailable_reason=unavailable_reason)
+    return HoldFormData(
+        csrf_token=csrf_token,
+        branches=branches,
+        unavailable_reason=unavailable_reason,
+        legacy_form=legacy_form,
+    )

@@ -1,4 +1,4 @@
-from app.domains.auth.account_parser import parse_account_page, parse_charges_page
+from app.domains.auth.account_parser import parse_account_page, parse_charges_page, parse_hold_form
 
 
 def _make_koha_account_html(
@@ -244,6 +244,71 @@ class TestParseAccountPage:
 </body></html>"""
         result = parse_account_page(html, "B240119CS")
         assert result.checked_out_books[0].title == "My Book"
+
+    def test_parses_legacy_hold_cancel_form_without_csrf(self):
+        html = """<html><body>
+          <span class="userlabel">Welcome, Test User</span>
+          <table><tbody><tr>
+            <td class="title">Test title</td>
+            <td><form id="delete_hold_17" action="/cgi-bin/koha/opac-modrequest.pl" method="post">
+              <input type="hidden" name="biblionumber" value="42">
+              <input type="hidden" name="reserve_id" value="17">
+              <button type="submit">Cancel</button>
+            </form></td>
+          </tr></tbody></table>
+        </body></html>"""
+
+        result = parse_account_page(html, "B240119CS")
+
+        assert len(result.holds) == 1
+        assert result.holds[0].reserve_id == "17"
+        assert result.holds[0].biblio_id == 42
+        assert result.holds[0].csrf_token is None
+        assert result.holds[0].legacy_form is True
+
+    def test_extracts_patron_id_from_legacy_renewal_form(self):
+        html = """<html><body>
+          <span class="userlabel">Welcome, Test User</span>
+          <form id="renewall" action="/cgi-bin/koha/opac-renew.pl" method="post">
+            <input type="hidden" name="borrowernumber" value="61">
+            <input type="hidden" name="item" value="1">
+          </form>
+        </body></html>"""
+
+        result = parse_account_page(html, "B240119CS")
+
+        assert result.koha_patron_id == "61"
+
+
+class TestParseHoldForm:
+    def test_legacy_reserve_form_without_csrf_is_holdable(self):
+        html = """<html><body>
+          <form action="/cgi-bin/koha/opac-reserve.pl" method="post">
+            <input type="hidden" name="place_reserve" value="1">
+            <select name="branch">
+              <option value="CPL" selected>Centerville</option>
+              <option value="FFL">Fairfield</option>
+            </select>
+          </form>
+        </body></html>"""
+
+        result = parse_hold_form(html, "B240119CS", 42)
+
+        assert result.holdable is True
+        assert result.legacy_form is True
+        assert result.csrf_token is None
+        assert [(branch.code, branch.name) for branch in result.branches] == [
+            ("CPL", "Centerville"),
+            ("FFL", "Fairfield"),
+        ]
+
+    def test_reserve_page_without_form_is_not_holdable(self):
+        html = """<html><body><p>Item is not available for holds</p></body></html>"""
+
+        result = parse_hold_form(html, "B240119CS", 42)
+
+        assert result.holdable is False
+        assert result.legacy_form is False
 
 
 def _make_koha_charges_html(

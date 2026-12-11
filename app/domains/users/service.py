@@ -52,6 +52,7 @@ def _dict_to_account(data: dict) -> AccountPageData:
     return AccountPageData(
         name=data["name"],
         email=data.get("email"),
+        koha_patron_id=data.get("koha_patron_id"),
         loan_count=data.get("loan_count", 0),
         loan_limit=data.get("loan_limit", 0),
         outstanding_fine=data.get("outstanding_fine", 0.0),

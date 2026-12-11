@@ -58,7 +58,7 @@ class FakeRepository:
             if b.isbn and isbn in b.isbn
         ]
 
-    async def search_books(self, query, offset=None, limit=None):
+    async def search_books(self, query, offset=None, limit=None, categories=None):
         self._call_count += 1
         q = query.lower()
         results = [
@@ -67,10 +67,28 @@ class FakeRepository:
             or any(q in a.lower() for a in b.authors or [])
             or any(q in c.lower() for c in b.categories or [])
         ]
+        if categories:
+            wanted = {category.lower() for category in categories}
+            results = [
+                b for b in results
+                if wanted.intersection(category.lower() for category in b.categories or [])
+            ]
         total = len(results)
         if offset is not None and limit is not None:
             results = results[offset:offset + limit]
         return results, total
+
+    async def get_available_categories(self, query):
+        q = query.lower()
+        categories = {
+            category
+            for book in self._books
+            if q in book.title.lower()
+            or any(q in author.lower() for author in book.authors or [])
+            or any(q in category.lower() for category in book.categories or [])
+            for category in book.categories or []
+        }
+        return sorted(categories)
 
     async def browse_books(self, offset=0, limit=20, sort_by="title", sort_order="asc"):
         self._call_count += 1

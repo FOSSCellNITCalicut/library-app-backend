@@ -3,6 +3,7 @@ import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, TypeVar
+from urllib.parse import parse_qs, urlparse
 
 import bcrypt
 import httpx
@@ -207,7 +208,8 @@ async def fetch_and_parse_hold_form(cgisessid: str, roll_no: str, biblio_id: int
 
 async def place_hold(cgisessid: str, roll_no: str, biblio_id: int, branch_code: str) -> tuple[bool, str]:
     """
-    Submit a hold on Koha's OPAC (opac-reserve.pl, op=cud-place_reserve).
+    Submit a hold through Koha's OPAC. Modern instances use the CSRF-protected
+    cud-place_reserve operation; older instances use the native reserve form.
 
     Koha's CSRF middleware ties the token to the session and (per upstream
     source) doesn't promise it survives across requests, so this re-fetches
@@ -228,17 +230,34 @@ async def place_hold(cgisessid: str, roll_no: str, biblio_id: int, branch_code: 
             form.branches[0].code,
         )
 
+    if form.csrf_token:
+        payload = {
+            "op": "cud-place_reserve",
+            "csrf_token": form.csrf_token,
+            "biblionumbers": str(biblio_id),
+            "single_bib": str(biblio_id),
+            "reserve_mode": "single",
+            "branch": branch_code,
+        }
+    else:
+        # Older Koha OPACs expose the native reserve form without a CSRF token.
+        # Preserve its fields and submit via the authenticated session cookie.
+        payload = {
+            "place_reserve": "1",
+            "biblionumbers": str(biblio_id),
+            "selecteditems": "",
+            "reserve_mode": "single",
+            "single_bib": str(biblio_id),
+            "branch": branch_code,
+            str(biblio_id): "any",
+            f"reqtype_{biblio_id}": "Any",
+            f"expiration_date_{biblio_id}": "",
+        }
+
     async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
         response = await client.post(
             _KOHA_RESERVE_URL,
-            data={
-                "op": "cud-place_reserve",
-                "csrf_token": form.csrf_token,
-                "biblionumbers": str(biblio_id),
-                "single_bib": str(biblio_id),
-                "reserve_mode": "single",
-                "branch": branch_code,
-            },
+            data=payload,
             cookies={"CGISESSID": cgisessid},
         )
 
@@ -271,7 +290,8 @@ _KOHA_RENEW_URL = f"{settings.KOHA_OPAC_URL}/cgi-bin/koha/opac-renew.pl"
 
 async def cancel_hold(cgisessid: str, roll_no: str, reserve_id: str) -> tuple[bool, str]:
     """
-    Cancel an existing hold via Koha's OPAC (opac-modrequest.pl, op=cud-cancel).
+    Cancel an existing hold via Koha's OPAC, using a CSRF-protected request
+    where supported and the authenticated legacy form otherwise.
 
     The cancel form's csrf_token is scoped to that specific hold row (see
     HoldItem docstring), so this re-fetches the patron's current holds list
@@ -282,18 +302,20 @@ async def cancel_hold(cgisessid: str, roll_no: str, reserve_id: str) -> tuple[bo
     """
     account = await fetch_and_parse_account_page(cgisessid, roll_no)
     hold = next((h for h in account.holds if h.reserve_id == reserve_id), None)
-    if hold is None or not hold.csrf_token:
+    if hold is None or (not hold.csrf_token and not hold.legacy_form):
         return False, "Could not find that hold. It may already be cancelled."
+
+    payload = {
+        "biblionumber": str(hold.biblio_id),
+        "reserve_id": reserve_id,
+    }
+    if hold.csrf_token:
+        payload.update({"op": "cud-cancel", "csrf_token": hold.csrf_token})
 
     async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
         response = await client.post(
             _KOHA_MODREQUEST_URL,
-            data={
-                "op": "cud-cancel",
-                "csrf_token": hold.csrf_token,
-                "biblionumber": str(hold.biblio_id),
-                "reserve_id": reserve_id,
-            },
+            data=payload,
             cookies={"CGISESSID": cgisessid},
         )
 
@@ -313,29 +335,38 @@ async def cancel_hold(cgisessid: str, roll_no: str, reserve_id: str) -> tuple[bo
 
 async def renew_book(cgisessid: str, roll_no: str, issue_id: int) -> tuple[bool, str]:
     """
-    Renew a checked-out item via Koha's OPAC (opac-renew.pl, op=cud-renew).
+    Renew a checked-out item via Koha's OPAC using its modern CSRF operation
+    or the legacy renew-selected form.
 
-    Koha identifies loans by issue_id (the loan record), not by itemnumber.
-    The POST parameter is `issue` (not `item`) -- confirmed from opac-renew.pl
-    source which calls multi_param('issue').
+    Modern Koha identifies loans by issue_id and expects `issue`. Legacy Koha
+    also accepts that field, plus the OPAC origin and borrower number.
 
-    Re-fetches the account page for a fresh CSRF token before POSTing.
+    Re-fetches the account page for a fresh token or legacy form context.
     Raises KohaSessionExpired -- same contract as fetch_and_parse_account_page.
     Returns (success, message).
     """
     account = await fetch_and_parse_account_page(cgisessid, roll_no)
     csrf_token = account.renewal_csrf_token
-    if not csrf_token:
+    if csrf_token:
+        payload = {
+            "op": "cud-renew",
+            "csrf_token": csrf_token,
+            "issue": str(issue_id),
+        }
+    elif account.koha_patron_id:
+        # Older Koha OPACs submit the native renewal form without a CSRF token.
+        payload = {
+            "issue": str(issue_id),
+            "from": "opac_user",
+            "borrowernumber": account.koha_patron_id,
+        }
+    else:
         return False, "Could not get renewal token from Koha. Try renewing on the OPAC website."
 
     async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
         response = await client.post(
             _KOHA_RENEW_URL,
-            data={
-                "op": "cud-renew",
-                "csrf_token": csrf_token,
-                "issue": str(issue_id),
-            },
+            data=payload,
             cookies={"CGISESSID": cgisessid},
         )
 
@@ -357,7 +388,12 @@ async def renew_book(cgisessid: str, roll_no: str, issue_id: int) -> tuple[bool,
                 )
                 return False, message
 
-        if "error=" in location or "failed" in location:
+        query = parse_qs(urlparse(location).query, keep_blank_values=True)
+        has_error = any(
+            any(value.strip() for value in query.get(key, []))
+            for key in ("error", "renew_error", "failed")
+        )
+        if has_error:
             logger.warning(
                 "Renewal declined for roll_no=%s issue_id=%s: %s", roll_no, issue_id, location,
             )
