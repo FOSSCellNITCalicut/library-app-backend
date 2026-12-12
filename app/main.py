@@ -9,13 +9,13 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.logging import configure_logging
 from app.core.config import settings
-from app.core import cache as _cache
+from app.core import redis as _cache
 from app.integrations.koha.client import KohaClient
-from app.domains.sync.workers.availability_worker import AvailabilityWorker
-from app.domains.sync.workers.metadata_cleanup_worker import MetadataCleanupWorker
-from app.domains.sync.workers.metadata_worker import MetadataWorker
+from app.workers.availability_sync.worker import AvailabilityWorker
+from app.workers.cleanup.stale_metadata import MetadataCleanupWorker
+from app.workers.metadata_sync.worker import MetadataWorker
 from app.integrations.google_books.client import google_books_client
-from app.workers.enrichment.google_books_worker import GoogleBooksWorker
+from app.workers.enrichment.worker import GoogleBooksWorker
 
 __version__ = "0.1.0"
 

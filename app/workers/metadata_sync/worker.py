@@ -5,12 +5,12 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import cache as _cache
+from app.core import redis as _cache
 from app.core.config import settings
-from app.db.database import AsyncSessionLocal
+from app.core.database import AsyncSessionLocal
 from app.domains.books.models import Book
 from app.domains.sync.models import JobStatus, MetadataQueue
-from app.domains.sync.marc_parser import marc_parser
+from app.integrations.koha.marc import marc_parser
 from app.integrations.koha.client import KohaClient, koha_client
 
 

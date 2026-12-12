@@ -22,7 +22,7 @@ from app.domains.auth.account_parser import (
     parse_hold_form,
 )
 from app.domains.auth.crypto import CredsEncryptionUnavailable, decrypt_password, encrypt_password
-from app.domains.auth.models import User
+from app.domains.users.models import User
 from app.domains.auth.google_oauth import extract_student_roll_no, verify_google_id_token
 
 logger = logging.getLogger(__name__)

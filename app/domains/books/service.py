@@ -11,7 +11,7 @@ from datetime import date, datetime, timezone
 from sqlalchemy import delete, update
 from sqlalchemy.dialects.postgresql import insert
 
-from app.core import cache as _cache
+from app.core import redis as _cache
 from app.domains.books.models import Book, BookCopy
 from app.domains.books.schemas import (
     BookAvailabilitySchema,

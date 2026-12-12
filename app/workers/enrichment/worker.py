@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, select, update
 
 from app.core.config import settings
-from app.db.database import AsyncSessionLocal
+from app.core.database import AsyncSessionLocal
 from app.domains.books.models import Book
 from app.integrations.google_books.client import (
     GoogleBooksFetchError,

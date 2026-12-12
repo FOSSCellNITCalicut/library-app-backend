@@ -3,7 +3,7 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import cache as _cache
+from app.core import redis as _cache
 from app.domains.auth.account_parser import (
     AccountPageData,
     CheckedOutBook as _ParsedBook,
