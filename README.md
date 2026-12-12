@@ -163,13 +163,12 @@ python -m scripts.seed_missing_books --ids-file scripts/missing_ids.txt --limit 
 ```
 app/
   main.py                 # FastAPI entrypoint + lifespan (starts workers)
-  core/                   # config, database, cache, logging
-  api/v1/                 # versioned routers (books, auth, users, ...)
-  domains/                # books, auth, users, sync, catalog, curriculum, ...
-  integrations/           # koha/, google_books/ clients
-  workers/                # enrichment (google books)
-  db/                     # models, seeds, triggers
-alembic/                  # migrations
+  core/                   # config, database, Redis client, logging
+  api/                    # middleware and versioned route modules
+  domains/                # domain models, schemas, repositories, services
+  integrations/           # Koha client/MARC parser and Google Books client
+  workers/                # availability, metadata, cleanup, enrichment
+  db/migrations/          # Alembic migrations
 scripts/                  # one-off operational scripts
 documentation/            # architecture, api, auth, database, caching, ...
 ```

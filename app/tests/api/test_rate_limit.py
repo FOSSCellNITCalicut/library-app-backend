@@ -1,6 +1,6 @@
 import time
 
-from app.core import ratelimit
+from app.api.middleware import rate_limit as ratelimit
 
 
 def test_allows_up_to_limit() -> None:

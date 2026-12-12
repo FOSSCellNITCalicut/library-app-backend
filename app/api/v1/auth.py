@@ -3,9 +3,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import ratelimit
+from app.api.middleware import rate_limit as ratelimit
 from app.core.config import settings
-from app.db.database import get_db
+from app.core.database import get_db
 from app.domains.auth import service
 from app.domains.auth.schemas import (
     LoginRequest,

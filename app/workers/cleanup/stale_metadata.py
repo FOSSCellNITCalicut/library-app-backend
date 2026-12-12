@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, delete
 
-from app.db.database import AsyncSessionLocal
+from app.core.database import AsyncSessionLocal
 from app.domains.sync.models import JobStatus, MetadataQueue
 
 

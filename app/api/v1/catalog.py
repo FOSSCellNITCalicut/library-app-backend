@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Path,Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.database import get_db
+from app.core.database import get_db
 from app.domains.books.service import BookService
 from app.domains.books.repository import BooksRepository
 from app.domains.catalog.service import CatalogService

@@ -53,10 +53,10 @@ import httpx
 from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert
 
-from app.db.database import AsyncSessionLocal
+from app.core.database import AsyncSessionLocal
 from app.domains.books.models import Book, BookCopy
-from app.domains.sync.marc_parser import marc_parser
-from app.domains.sync.workers.availability_worker import (
+from app.integrations.koha.marc import marc_parser
+from app.workers.availability_sync.worker import (
     AvailabilityWorker,
     _parse_koha_date,
 )

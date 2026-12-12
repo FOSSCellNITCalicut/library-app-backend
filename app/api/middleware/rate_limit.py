@@ -9,7 +9,7 @@ everyone out of login.
 import logging
 import time
 
-from app.core import cache
+from app.core import redis as cache
 
 logger = logging.getLogger(__name__)
 

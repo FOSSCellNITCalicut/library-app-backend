@@ -5,9 +5,9 @@ from datetime import date, datetime, timezone
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import cache as _cache
+from app.core import redis as _cache
 from app.core.config import settings
-from app.db.database import AsyncSessionLocal
+from app.core.database import AsyncSessionLocal
 from app.domains.books.models import Book, BookCopy
 from app.domains.sync.models import SyncState
 from app.domains.sync.queue_service import enqueue_metadata_job
