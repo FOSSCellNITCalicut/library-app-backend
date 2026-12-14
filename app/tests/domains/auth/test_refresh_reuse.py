@@ -1,0 +1,133 @@
+# Refresh-token rotation and reuse detection.
+#
+# The bug these tests pin down: reuse detection used to `db.delete(user)`,
+# wiping the whole account and, with a second stale client, causing an
+# infinite login -> 401 -> refresh -> delete loop. The user row must survive
+# every path, and only a genuine replay of the just-rotated token may revoke
+# the session.
+
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from app.domains.auth import service
+
+
+class _Result:
+    def __init__(self, user):
+        self._user = user
+
+    def scalar_one_or_none(self):
+        return self._user
+
+
+class _FakeDb:
+    """Just enough AsyncSession for refresh(): execute/commit/delete."""
+
+    def __init__(self, user):
+        self.user = user
+        self.deleted = False
+        self.commits = 0
+
+    async def execute(self, _query):
+        return _Result(self.user)
+
+    async def commit(self):
+        self.commits += 1
+
+    async def delete(self, _obj):
+        self.deleted = True
+
+
+def _user(current_jti, prev_jti=None):
+    return SimpleNamespace(
+        roll_no="B23CS001",
+        name="Test User",
+        refresh_token_hash=service._hash_token(current_jti),
+        prev_refresh_token_hash=service._hash_token(prev_jti) if prev_jti else None,
+    )
+
+
+def _refresh_token(jti):
+    return service.create_refresh_token("B23CS001", jti)
+
+
+@pytest.mark.asyncio
+async def test_current_token_rotates_and_keeps_one_generation_of_history():
+    user = _user(current_jti="jti-current")
+    db = _FakeDb(user)
+
+    access, refresh = await service.refresh(_refresh_token("jti-current"), db)
+
+    assert access and refresh
+    assert not db.deleted, "a healthy rotation must never delete the user"
+    # The outgoing token is remembered (as its hash) so a replay can be
+    # recognised -- bcrypt salts, so compare by verification, not equality.
+    assert service._verify_token_hash("jti-current", user.prev_refresh_token_hash)
+    # The newly issued token is the one on record now.
+    new_jti = service.decode_token(refresh)["jti"]
+    assert service._verify_token_hash(new_jti, user.refresh_token_hash)
+    assert not service._verify_token_hash("jti-current", user.refresh_token_hash)
+
+
+@pytest.mark.asyncio
+async def test_replaying_the_rotated_away_token_revokes_the_session_but_keeps_the_user():
+    user = _user(current_jti="jti-new", prev_jti="jti-old")
+    db = _FakeDb(user)
+
+    with pytest.raises(HTTPException) as exc:
+        await service.refresh(_refresh_token("jti-old"), db)
+
+    assert exc.value.status_code == 401
+    assert not db.deleted, "reuse detection must revoke the session, not the account"
+    # Session is dead: neither the old nor the new token verifies anymore.
+    assert user.prev_refresh_token_hash is None
+    assert not service._verify_token_hash("jti-old", user.refresh_token_hash)
+    assert not service._verify_token_hash("jti-new", user.refresh_token_hash)
+
+
+@pytest.mark.asyncio
+async def test_stale_token_from_an_older_generation_is_rejected_without_touching_the_session():
+    user = _user(current_jti="jti-current", prev_jti="jti-previous")
+    db = _FakeDb(user)
+
+    with pytest.raises(HTTPException) as exc:
+        await service.refresh(_refresh_token("jti-from-the-dawn-of-time"), db)
+
+    assert exc.value.status_code == 401
+    assert not db.deleted, "an unknown token is not proof of theft"
+    # The live session is untouched: current and previous hashes still stand.
+    assert service._verify_token_hash("jti-current", user.refresh_token_hash)
+    assert service._verify_token_hash("jti-previous", user.prev_refresh_token_hash)
+
+
+@pytest.mark.asyncio
+async def test_fresh_login_clears_reuse_evidence(monkeypatch):
+    # login() upserts a brand-new User(...) over the old row; the previous
+    # generation's hash must be explicitly nulled so a replay of the old
+    # session can't be mistaken for reuse of the new one.
+    async def _fake_koha_login(_user_id, _password):
+        return "cgisess-id", SimpleNamespace(name="Test User", email="t@nitc.ac.in")
+
+    monkeypatch.setattr(service, "_koha_login", _fake_koha_login)
+
+    merged = {}
+
+    class _MergeDb:
+        async def merge(self, user):
+            merged["user"] = user
+
+        async def commit(self):
+            merged["committed"] = True
+
+    access, refresh, _name = await service.login(
+        "B23CS001", "secret", remember_me=False, db=_MergeDb()
+    )
+
+    assert access and refresh
+    assert merged["committed"]
+    assert merged["user"].prev_refresh_token_hash is None
+    # And the freshly issued token is the one on record.
+    new_jti = service.decode_token(refresh)["jti"]
+    assert service._verify_token_hash(new_jti, merged["user"].refresh_token_hash)

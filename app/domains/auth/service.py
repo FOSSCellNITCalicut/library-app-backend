@@ -488,6 +488,9 @@ async def login(roll_no: str, password: str, remember_me: bool, db: AsyncSession
         name=name,
         email=email,
         refresh_token_hash=refresh_hash,
+        # A fresh login starts a new token generation: drop any reuse evidence
+        # left over from the previous session.
+        prev_refresh_token_hash=None,
         creds_enc=creds_enc,
     )
     await db.merge(user)
@@ -504,7 +507,8 @@ async def refresh(refresh_token_str: str, db: AsyncSession) -> tuple[str, str]:
 
     1. Validate JWT signature + expiry.
     2. Verify the token is the one currently on record (hash comparison).
-    3. If a revoked token is submitted, invalidate the entire session (reuse detection).
+    3. If the token rotated away on the last refresh is resubmitted, revoke
+       the session (reuse detection) -- but keep the user row.
     4. Issue new access + refresh tokens atomically.
 
     Returns (new_access_token, new_refresh_token).
@@ -528,21 +532,36 @@ async def refresh(refresh_token_str: str, db: AsyncSession) -> tuple[str, str]:
     if not jti:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token format")
 
-    if not _verify_token_hash(jti, user.refresh_token_hash):
-        # Revoked token was submitted -- session is likely compromised.
-        logger.warning("Refresh token reuse detected for roll_no=%s -- invalidating session", roll_no)
-        await db.delete(user)
+    if _verify_token_hash(jti, user.refresh_token_hash):
+        # Current token -- rotate it, remembering the outgoing hash for one
+        # generation so a replay of it can be recognised as reuse.
+        new_jti = secrets.token_urlsafe(32)
+        new_access_token = create_access_token(roll_no, user.name)
+        new_refresh_token = create_refresh_token(roll_no, new_jti)
+
+        user.prev_refresh_token_hash = user.refresh_token_hash
+        user.refresh_token_hash = _hash_token(new_jti)
+        await db.commit()
+
+        return new_access_token, new_refresh_token
+
+    if user.prev_refresh_token_hash and _verify_token_hash(jti, user.prev_refresh_token_hash):
+        # The token we just rotated away came back: treat it as reuse and
+        # revoke the session. The user row itself must survive -- deleting it
+        # here used to wipe the whole account (Google binding, remember-me
+        # creds, Koha session) and, with a second stale client, produced an
+        # infinite login -> 401 -> refresh -> delete loop.
+        logger.warning("Refresh token reuse detected for roll_no=%s -- revoking session", roll_no)
+        user.refresh_token_hash = _hash_token(secrets.token_urlsafe(32))
+        user.prev_refresh_token_hash = None
         await db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token already used")
 
-    new_jti = secrets.token_urlsafe(32)
-    new_access_token = create_access_token(roll_no, user.name)
-    new_refresh_token = create_refresh_token(roll_no, new_jti)
-
-    user.refresh_token_hash = _hash_token(new_jti)
-    await db.commit()
-
-    return new_access_token, new_refresh_token
+    # Neither the current nor the previous token: a stale token from an old
+    # device or a client that lost a refresh race. Reject it without touching
+    # the live session -- a mismatch here is not proof of theft.
+    logger.info("Stale refresh token presented for roll_no=%s -- rejecting", roll_no)
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token expired or invalid")
 
 
 _KOHA_CHARGES_URL = f"{settings.KOHA_OPAC_URL}/cgi-bin/koha/opac-account.pl"
