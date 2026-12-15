@@ -69,12 +69,27 @@ Steps:
 
 2. Backend validates that both fields are present and non-empty.
 
-3. Backend creates a form-encoded POST request to Koha's `opac-user.pl` with:
-   - `userid` — roll number
-   - `password` — plaintext password
+3. Backend GETs Koha's `opac-user.pl` to open a session and read the CSRF
+   token Koha embeds in the form, then creates a form-encoded POST request to
+   the same URL with:
+   - `login_userid` / `userid` — roll number (Koha renamed the field in 24.05;
+     both spellings are sent so one build works against old and new OPACs)
+   - `login_password` / `password` — plaintext password
+   - `login_op` / `op` — `cud-login`; required so Koha does not blank the
+     credentials out of the query before checking them (25.11+ reads
+     `login_op`, 24.05/24.11 read `op`)
    - `koha_login_context` — set to `opac`
+   - `csrf_token` — from the preceding GET, when the OPAC provides one. Koha
+     >= 24.05 rejects a login POST without a session-matching token with
+     `403` before it ever looks at the credentials.
 
-4. Koha responds. A **non-200 status code** indicates login success (Koha returns a redirect on successful auth). A **200 status** means credentials are invalid.
+4. Koha responds. A **303 status** indicates login success — Koha uses the
+   Post/Redirect/Get pattern to send the browser back to the account page. A
+   **200 status that renders the login form** means credentials are invalid.
+
+   A `403` means the CSRF token was refused (expired, or issued for a
+   different session); the backend re-fetches the form with a fresh token and
+   retries once before counting it as a failure.
 
    If Koha is unreachable (connection error, timeout) or returns a 5xx, the backend retries up to `MAX_KOHA_LOGIN_RETRIES` (default 3) times with exponential backoff (1s, 2s, ...) before giving up with `502 Bad Gateway`. A 200 response (wrong credentials) is never retried -- it's a definitive answer, not a transient failure.
 
