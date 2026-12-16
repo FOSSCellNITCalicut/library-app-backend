@@ -269,5 +269,54 @@ class KohaClient:
 
         return response.json()
 
+    async def checkout(self, patron_id: int, external_id: str, library: str):
+        """Check out an item to a patron through Koha."""
+        try:
+            response =  await self._post(
+                "/checkouts",
+                json={
+                    "patron_id": patron_id,
+                    "external_id": external_id,
+                },
+                headers={
+                    "x-koha-library": library,
+                },
+            )
+
+            response.raise_for_status()
+        
+        except httpx.HTTPStatusError as e:
+            logger.warning(
+                "HTTP %s Couldn't checkout book with external_id=%s",
+                e.response.status_code,
+                external_id,
+            )
+            return None
+
+        return response.json()
+
+    async def checkin(self, external_id: str, library: str):
+        try:
+            response =  await self._post(
+                "/checkins",
+                json={
+                    "external_id": external_id,
+                },
+                headers={
+                    "x-koha-library": library,
+                },
+            )
+
+            response.raise_for_status()
+        
+        except httpx.HTTPStatusError as e:
+            logger.warning(
+                "HTTP %s Couldn't checkin book with external_id=%s",
+                e.response.status_code,
+                external_id,
+            )
+            return None
+
+        return response.json()
 
 koha_client = KohaClient()
