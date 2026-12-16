@@ -45,6 +45,11 @@ class User(Base):
     # bcrypt hash of the current refresh token -- never the raw token.
     refresh_token_hash: Mapped[str] = mapped_column(Text, nullable=False)
 
+    # Hash of the refresh token rotated away by the last successful refresh.
+    # Kept for one generation so a replay of it can be recognised as reuse;
+    # NULL otherwise (fresh login, or after the session has been revoked).
+    prev_refresh_token_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
