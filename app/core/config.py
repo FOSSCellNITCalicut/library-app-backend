@@ -12,6 +12,10 @@ class Settings(BaseSettings):
     # generated in the staff client: patron -> More -> Manage API keys).
     # Required once Koha disables anonymous access to the public routes
     # (RESTPublicAnonymousRequests = Disable).
+
+    # Final release must switch them to be mandatory instead of optional.
+    # Production needs to fail fast instead of failing when making an API request.
+    # Also making this change can remove some code from `client.py`
     KOHA_OAUTH_CLIENT_ID: str | None = None
     KOHA_OAUTH_CLIENT_SECRET: str | None = None
     # Defaults to <origin of KOHA_BASE_URL>/api/v1/oauth/token when empty.
