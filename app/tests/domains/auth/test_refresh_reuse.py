@@ -12,6 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.domains.auth import service
+from app.domains.auth.errors import KohaSessionExpired
 
 
 class _Result:
@@ -84,6 +85,7 @@ async def test_replaying_the_rotated_away_token_revokes_the_session_but_keeps_th
     assert not db.deleted, "reuse detection must revoke the session, not the account"
     # Session is dead: neither the old nor the new token verifies anymore.
     assert user.prev_refresh_token_hash is None
+    assert user.cgisessid == "", "revocation must blank the Koha session marker"
     assert not service._verify_token_hash("jti-old", user.refresh_token_hash)
     assert not service._verify_token_hash("jti-new", user.refresh_token_hash)
 
@@ -144,3 +146,86 @@ async def test_fresh_login_clears_reuse_evidence(monkeypatch):
         # And the freshly issued token is the one on record.
         new_jti = service.decode_token(refresh)["jti"]
         assert service._verify_token_hash(new_jti, saved.refresh_token_hash)
+
+
+@pytest.mark.asyncio
+async def test_logout_revokes_session_but_keeps_user_binding_and_remembered_password(monkeypatch):
+    user = _user(current_jti="jti-live", prev_jti="jti-previous")
+    user.cgisessid = "cgisessid-abc"
+    user.creds_enc = b"encrypted-password"
+    user.google_sub = "google-sub-123"
+    db = _FakeDb(user)
+
+    koha_logouts: list[str] = []
+
+    async def _fake_koha_logout(cgisessid):
+        koha_logouts.append(cgisessid)
+
+    monkeypatch.setattr(service, "_koha_logout", _fake_koha_logout)
+
+    cache_deletes: list[str] = []
+
+    async def _fake_cache_delete(*keys):
+        cache_deletes.extend(keys)
+
+    monkeypatch.setattr(service._cache, "delete", _fake_cache_delete)
+
+    await service.logout("B23CS001", db)
+
+    assert koha_logouts == ["cgisessid-abc"]
+    assert not db.deleted, "logout must revoke the session, not delete the account"
+    # Identity and the remembered Koha password survive; the live
+    # sessions do not (blank cgisessid blocks mid-session resurrection).
+    assert user.google_sub == "google-sub-123"
+    assert user.creds_enc == b"encrypted-password"
+    assert user.cgisessid == ""
+    assert user.prev_refresh_token_hash is None
+    assert not service._verify_token_hash("jti-live", user.refresh_token_hash)
+    # Cached patron data must not be served to a still-unexpired access token.
+    assert cache_deletes == [
+        service._cache.account_key("B23CS001"),
+        service._cache.charges_key("B23CS001"),
+        service._cache.borrowed_set_key("B23CS001"),
+    ]
+
+    # The pre-logout refresh token is dead.
+    with pytest.raises(HTTPException) as exc:
+        await service.refresh(_refresh_token("jti-live"), db)
+    assert exc.value.status_code == 401
+    assert not db.deleted
+
+
+@pytest.mark.asyncio
+async def test_logout_without_a_user_row_is_a_noop(monkeypatch):
+    db = _FakeDb(None)
+
+    async def _fail_koha_logout(_cgisessid):  # pragma: no cover - must not be called
+        raise AssertionError("_koha_logout called without a user row")
+
+    monkeypatch.setattr(service, "_koha_logout", _fail_koha_logout)
+
+    await service.logout("B23CS001", db)
+
+    assert not db.deleted
+    assert db.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_reauthenticate_refuses_to_resurrect_a_revoked_session(monkeypatch):
+    # After logout/reuse-revocation the remembered password is kept only
+    # for the next interactive login; a mid-session call (e.g. via a
+    # still-unexpired access token) must not use it to rebuild the
+    # Koha session.
+    user = _user(current_jti="jti-live")
+    user.cgisessid = ""
+    user.creds_enc = b"encrypted-password"
+
+    async def _fail_koha_login(*_args):  # pragma: no cover - must not be called
+        raise AssertionError("_koha_login called for a revoked session")
+
+    monkeypatch.setattr(service, "_koha_login", _fail_koha_login)
+
+    with pytest.raises(KohaSessionExpired):
+        await service.reauthenticate(user, _FakeDb(user))
+
+    assert user.creds_enc == b"encrypted-password", "blocked re-auth must not consume the remembered password"
