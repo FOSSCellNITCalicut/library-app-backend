@@ -16,6 +16,7 @@ from app.workers.cleanup.stale_metadata import MetadataCleanupWorker
 from app.workers.metadata_sync.worker import MetadataWorker
 from app.integrations.google_books.client import google_books_client
 from app.workers.enrichment.worker import GoogleBooksWorker
+from app.domains.auth.errors import register_koha_error_handlers
 
 __version__ = "0.1.0"
 
@@ -100,6 +101,8 @@ app = FastAPI(
     version=__version__,
     lifespan=lifespan,
 )
+
+register_koha_error_handlers(app)
 
 
 def _parse_cors_origins(value: str) -> list[str]:

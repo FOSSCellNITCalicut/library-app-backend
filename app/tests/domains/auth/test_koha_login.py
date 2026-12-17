@@ -22,7 +22,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.core.config import settings
-from app.domains.auth.service import KohaAuthError, _koha_login
+from app.domains.auth.errors import KohaAuthError
+from app.domains.auth.service import _koha_login
 
 LOGIN_URL = "http://koha.test/cgi-bin/koha/opac-user.pl"
 

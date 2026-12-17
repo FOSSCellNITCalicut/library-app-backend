@@ -19,6 +19,11 @@ class KohaServerError(KohaError):
     """Raised when Koha returns a 5xx response."""
 
 
+def default_api_base_url(base_url: str) -> str:
+    parts = urlsplit(base_url)
+    return urlunsplit((parts.scheme, parts.netloc, "/api/v1", "", ""))
+
+
 def default_token_url(base_url: str) -> str:
     """`<origin of KOHA_BASE_URL>/api/v1/oauth/token`.
 
@@ -33,8 +38,12 @@ def default_token_url(base_url: str) -> str:
 class KohaClient:
     def __init__(self):
         self.base_url = settings.KOHA_BASE_URL
-        self.token_url = settings.KOHA_OAUTH_TOKEN_URL or default_token_url(
+        configured_api_base = settings.KOHA_API_BASE_URL.rstrip("/")
+        self.api_base_url = configured_api_base or default_api_base_url(
             settings.KOHA_BASE_URL
+        )
+        self.token_url = settings.KOHA_OAUTH_TOKEN_URL or default_token_url(
+            self.api_base_url
         )
 
         self.client = httpx.AsyncClient(
@@ -64,20 +73,25 @@ class KohaClient:
 
         Returns None when no client id/secret is configured (anonymous access
         still works as long as Koha's RESTPublicAnonymousRequests is enabled).
-        Failures never raise: the caller falls back to the last known token, or
-        to no auth header at all.
+        
+        Raises RuntimeError if a configured OAuth token cannot be obtained.
         """
+        # When fail-fast is considered from config.py for CLIENT_ID and SECRET,
+        # what's the need to check here again? Anyway don't you think it should raise
+        # error instead of just returning `None`? Returning `None` would unnecessarily
+        # fail without us able to identify the root cause.
         if not self.oauth_configured:
             return None
 
         skew = settings.KOHA_OAUTH_CLOCK_SKEW_SECONDS
         if self._access_token and time.monotonic() < self._expires_at - skew:
             return self._access_token
-
+        
+        # Obviously prevents multiple concurrent requests
+        # from hitting the KOHA API simultaneously.
         async with self._token_lock:
-            now = time.monotonic()
-            # Another coroutine may have refreshed while we waited on the lock.
-            if self._access_token and now < self._expires_at - skew:
+            # Another coroutine may have refreshed while the current thread waited on the lock
+            if self._access_token and time.monotonic() < self._expires_at - skew:
                 return self._access_token
 
             try:
@@ -98,23 +112,28 @@ class KohaClient:
                     self.token_url,
                     exc,
                 )
-                return self._access_token
 
+                # If Koha Service is unavailable, we cannot return potentially expired access token again to the caller
+                raise RuntimeError("Failed to obtain Koha access token") from exc
+
+            # Is this defensive approach needed?
+            # I mean Koha's API will be fixed for this version we're building right?
             token = payload.get("access_token")
             if not token:
                 logger.warning(
                     "Koha OAuth2 token response contained no access_token: %s",
                     sorted(payload),
                 )
-                return self._access_token
+                raise RuntimeError("Koha OAuth response contained no access_token")
 
             self._access_token = token
-            self._expires_at = now + float(payload.get("expires_in", 3600))
+            self._expires_at = time.monotonic() + float(payload.get("expires_in", 3600))
             return token
 
-    def _invalidate_token(self) -> None:
-        self._access_token = None
-        self._expires_at = 0.0
+    def _invalidate_token(self, failed_token: str):
+        if self._access_token == failed_token:
+            self._access_token = None
+            self._expires_at = 0.0
 
     async def _get(self, path: str, **kwargs) -> httpx.Response:
         """GET with a Bearer token attached, retrying once on 401.
@@ -122,6 +141,10 @@ class KohaClient:
         A 401 means Koha rejected our token (expired, revoked or the API key
         was regenerated), so drop the cached token and ask for a fresh one.
         """
+        # Again ideally it should fail in production immediately at startup.
+        if not self.oauth_configured:
+            raise RuntimeError("Koha OAuth credentials are not configured")
+
         headers = dict(kwargs.pop("headers", None) or {})
 
         token = await self._get_access_token()
@@ -132,11 +155,53 @@ class KohaClient:
 
         if response.status_code == 401 and token:
             logger.info("Koha rejected the OAuth2 token (401); refreshing %s", path)
-            self._invalidate_token()
-            token = await self._get_access_token()
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
+
+            # Only invalidate if this is still the cached token. 
+            self._invalidate_token(failed_token=token) # Another coroutine may have already refreshed it.
+        
+            new_token = await self._get_access_token()
+            if new_token:
+                headers["Authorization"] = f"Bearer {new_token}"
                 response = await self.client.get(path, headers=headers, **kwargs)
+
+        return response
+
+    async def _post(self, path: str, json, **kwargs) -> httpx.Response:
+        """POST with OAuth authentication, retrying once on 401."""
+        # Again ideally it should fail in production immediately at startup.
+        if not self.oauth_configured:
+            raise RuntimeError("Koha OAuth credentials are not configured")
+
+        headers = dict(kwargs.pop("headers", None) or {})
+
+        # Same mechanism as the previous `_get` function
+        token = await self._get_access_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        response = await self.client.post(
+            path,
+            json=json,
+            headers=headers,
+            **kwargs,
+        )
+
+        if response.status_code == 401:
+            logger.info("Koha rejected OAuth2 token (401); refreshing %s", path)
+
+            self._invalidate_token(token)
+
+            new_token = await self._get_access_token()
+
+            if new_token:
+                headers["Authorization"] = f"Bearer {new_token}"
+
+                response = await self.client.post(
+                    path,
+                    json=json,
+                    headers=headers,
+                    **kwargs,
+                )
 
         return response
 
@@ -213,5 +278,54 @@ class KohaClient:
 
         return response.json()
 
+    async def checkout(self, patron_id: int, external_id: str, library: str):
+        """Check out an item to a patron through Koha."""
+        try:
+            response = await self._post(
+                f"{self.api_base_url}/checkouts",
+                json={
+                    "patron_id": patron_id,
+                    "external_id": external_id,
+                },
+                headers={
+                    "x-koha-library": library,
+                },
+            )
+
+            response.raise_for_status()
+
+        except httpx.HTTPStatusError as e:
+            logger.warning(
+                "HTTP %s Couldn't checkout book with external_id=%s",
+                e.response.status_code,
+                external_id,
+            )
+            return None
+
+        return response.json()
+
+    async def checkin(self, external_id: str, library: str):
+        try:
+            response = await self._post(
+                f"{self.api_base_url}/checkins",
+                json={
+                    "external_id": external_id,
+                },
+                headers={
+                    "x-koha-library": library,
+                },
+            )
+
+            response.raise_for_status()
+
+        except httpx.HTTPStatusError as e:
+            logger.warning(
+                "HTTP %s Couldn't checkin book with external_id=%s",
+                e.response.status_code,
+                external_id,
+            )
+            return None
+
+        return response.json()
 
 koha_client = KohaClient()
