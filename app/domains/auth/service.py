@@ -209,12 +209,10 @@ async def google_login(
         # Only this call site knows which detail the client needs; the
         # handler in errors.py renders it as a 401 either way.
         if student_roll_no and password is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
+            raise KohaAuthError(
                 detail={"code": "password_required", "user_type": "student"},
             ) from exc
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+        raise KohaAuthError(
             detail={"code": "invalid_credentials", "user_type": user_type},
         ) from exc
 
@@ -410,7 +408,7 @@ async def reauthenticate(user: User, db: AsyncSession) -> str:
         # Drop them so we don't keep retrying a doomed re-auth.
         user.creds_enc = None
         await db.commit()
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired, please log in again") from exc
+        raise KohaSessionExpired() from exc
 
     user.cgisessid = cgisessid
     user.name = account.name

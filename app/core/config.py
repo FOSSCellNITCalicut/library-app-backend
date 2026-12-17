@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     # Koha API Specific
     KOHA_BASE_URL: str = "https://opac.nitc.ac.in/api/v1/public"
+    KOHA_API_BASE_URL: str = ""
     KOHA_OPAC_URL: str = "https://opac.nitc.ac.in"  # base URL for opac-user.pl (CGI auth)
     KOHA_USERNAME: str | None = None
     KOHA_PASSWORD: str | None = None
@@ -12,6 +13,10 @@ class Settings(BaseSettings):
     # generated in the staff client: patron -> More -> Manage API keys).
     # Required once Koha disables anonymous access to the public routes
     # (RESTPublicAnonymousRequests = Disable).
+
+    # Final release must switch them to be mandatory instead of optional.
+    # Production needs to fail fast instead of failing when making an API request.
+    # Also making this change can remove some code from `client.py`
     KOHA_OAUTH_CLIENT_ID: str | None = None
     KOHA_OAUTH_CLIENT_SECRET: str | None = None
     
