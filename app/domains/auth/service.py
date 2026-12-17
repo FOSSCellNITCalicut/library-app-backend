@@ -24,6 +24,7 @@ from app.domains.auth.account_parser import (
     parse_hold_form,
 )
 from app.domains.auth.crypto import CredsEncryptionUnavailable, decrypt_password, encrypt_password
+from app.domains.auth.errors import KohaAuthError, KohaSessionExpired
 from app.domains.users.models import User
 from app.domains.auth.google_oauth import extract_student_roll_no, verify_google_id_token
 
@@ -35,22 +36,6 @@ _KOHA_LOGIN_URL = f"{settings.KOHA_OPAC_URL}/cgi-bin/koha/opac-user.pl"
 # ---------------------------------------------------------------------------
 # Koha OPAC authentication
 # ---------------------------------------------------------------------------
-
-class KohaAuthError(Exception):
-    """Raised when Koha rejects credentials. Never retried -- retrying a
-    wrong password just hammers Koha for no benefit."""
-
-
-class KohaSessionExpired(Exception):
-    """
-    Raised by Koha-authenticated calls (future user-domain endpoints: checkouts,
-    renew, holds, fines) when the stored CGISESSID is no longer valid -- e.g.
-    Koha returned its login page instead of the expected data.
-
-    call_with_koha_retry() catches this, re-authenticates using stored
-    "remember me" credentials if available, and retries once.
-    """
-
 
 def _login_payload(roll_no: str, password: str, csrf_token: str | None) -> dict[str, str]:
     """
@@ -136,7 +121,7 @@ async def _koha_login(roll_no: str, password: str) -> tuple[str, AccountPageData
                 served_login_form = is_login_page(response.text)
 
                 if served_login_form and status_code in (200, 401):
-                    raise KohaAuthError("Invalid credentials")
+                    raise KohaAuthError()
 
                 succeeded = status_code in (301, 302, 303, 307, 308) or (
                     status_code == 200 and not served_login_form
@@ -572,10 +557,9 @@ async def login(roll_no: str, password: str, remember_me: bool, db: AsyncSession
 
     Returns (access_token, refresh_token, user).
     """
-    try:
-        cgisessid, account = await _koha_login(roll_no, password)
-    except KohaAuthError:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid roll number or password")
+    # KohaAuthError propagates to the handler in errors.py, which renders
+    # it as 401 "Invalid roll number or password".
+    cgisessid, account = await _koha_login(roll_no, password)
 
     name = account.name
     email = account.email
@@ -662,13 +646,13 @@ async def google_login(
     try:
         cgisessid, account = await _koha_login(koha_user_id, koha_password)
     except KohaAuthError as exc:
+        # Only this call site knows which detail the client needs; the
+        # handler in errors.py renders it as a 401 either way.
         if student_roll_no and password is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
+            raise KohaAuthError(
                 detail={"code": "password_required", "user_type": "student"},
             ) from exc
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+        raise KohaAuthError(
             detail={"code": "invalid_credentials", "user_type": user_type},
         ) from exc
 
@@ -844,11 +828,12 @@ async def reauthenticate(user: User, db: AsyncSession) -> str:
     Re-login to Koha using the user's stored encrypted credentials, used when
     their CGISESSID has gone stale. Updates the stored cgisessid + name + email.
 
-    Raises HTTPException(401) if the user never enabled remember-me (no
-    creds_enc) -- the caller should surface this as "please log in again".
+    Raises KohaSessionExpired (rendered as 401 "Session expired, please
+    log in again" by the handler in errors.py) if the user never enabled
+    remember-me (no creds_enc).
     """
     if user.creds_enc is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired, please log in again")
+        raise KohaSessionExpired()
 
     password = decrypt_password(user.creds_enc)
 
@@ -859,7 +844,7 @@ async def reauthenticate(user: User, db: AsyncSession) -> str:
         # Drop them so we don't keep retrying a doomed re-auth.
         user.creds_enc = None
         await db.commit()
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired, please log in again") from exc
+        raise KohaSessionExpired() from exc
 
     user.cgisessid = cgisessid
     user.name = account.name
