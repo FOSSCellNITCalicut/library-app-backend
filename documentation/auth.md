@@ -309,7 +309,7 @@ Request → Extract token from Authorization header (Bearer scheme)
 | **Algorithm confusion attack** | Backend explicitly pins the signing algorithm to HS256. Rejects tokens with `alg: "none"` or asymmetric algorithms. |
 | **Stored credential compromise** | Encrypted with AES-GCM using a server-side key from environment. Decrypted only in-memory for re-authentication. Database access alone is insufficient to recover plaintext passwords. |
 | **Koha session expiry** | Backend detects stale CGISESSID (Koha returns login page instead of data). If stored credentials exist, auto re-authenticate and retry. Otherwise, return `401` prompting re-login. |
-| **Logout** | `POST /auth/logout` deletes the session record from the database, invalidating all tokens immediately. CGISESSID is abandoned. |
+| **Logout** | `POST /auth/logout` invalidates the Koha session and blanks the stored CGISESSID, rotates the stored refresh-token hash (killing all refresh tokens), and clears the user's cached account/charges data — but keeps the user row, so the Google binding survives. Remember-me credentials are also kept: the blank CGISESSID blocks mid-session re-authentication from resurrecting the session, while the next interactive Google login tries the remembered Koha password before prompting (falling back to the roll-number default, then to a password prompt). Access tokens are stateless and remain valid until their short expiry (15 min); Koha-backed calls in that window fail at the session check because re-authentication is refused for a revoked session. |
 | **Token replay** | Access tokens are short-lived. Refresh tokens use rotation + reuse detection. `jti` (unique token ID) can be added for server-side blacklisting if needed. |
 
 ---
@@ -330,8 +330,11 @@ faculty member.
 ```
 
 - Student emails matching `<name>_<rollno>@nitc.ac.in` are routed using the
-  extracted roll number. The backend first tries the roll number as both the
-  Koha username and password. A `401` with `detail.code=password_required`
+  extracted roll number. With no password supplied, the backend tries any
+  remembered Koha password (kept across logout when remember-me was enabled
+  at the previous login); if none is stored, it tries the roll number as
+  both the Koha username and password. Failure of the tried password
+  prompts: a `401` with `detail.code=password_required`
   means the app should ask for only the Koha password and retry with the same
   Google ID token.
 - Other verified NITC addresses are routed as faculty. The API responds with

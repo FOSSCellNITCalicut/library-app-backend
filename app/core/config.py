@@ -14,8 +14,11 @@ class Settings(BaseSettings):
     # (RESTPublicAnonymousRequests = Disable).
     KOHA_OAUTH_CLIENT_ID: str | None = None
     KOHA_OAUTH_CLIENT_SECRET: str | None = None
+    
     # Defaults to <origin of KOHA_BASE_URL>/api/v1/oauth/token when empty.
+    # With the updated implementation, setting this isn't needed unless Koha can be configured to use a custom endpoint.
     KOHA_OAUTH_TOKEN_URL: str = ""
+    
     KOHA_OAUTH_TIMEOUT_SECONDS: float = 10.0
     # Refresh the access token this many seconds before Koha expires it.
     KOHA_OAUTH_CLOCK_SKEW_SECONDS: int = 60
