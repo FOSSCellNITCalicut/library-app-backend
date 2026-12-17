@@ -337,10 +337,7 @@ async def logout(roll_no: str, db: AsyncSession) -> None:
     """
     Revoke the session in place, keeping the user row.
 
-    Deleting the row (the old behavior) also wiped the Google binding and
-    remember-me credentials. 
-    
-    Instead: invalidate the Koha session, rotate the refresh
+    Invalidate the Koha session, rotate the refresh
     token hash so no presented refresh token verifies again,
     and blank the cgisessid. The blank session is the marker that
     blocks reauthenticate() from silently resurrecting a Koha
@@ -355,6 +352,13 @@ async def logout(roll_no: str, db: AsyncSession) -> None:
         return
 
     await _koha_logout(user.cgisessid)
+
+    # Earlier the next 2 lines were absent. This meant users could call
+    # the refresh token endpoint to mint a new access token. This way
+    # they could read user information which have already been cached.
+    
+    # Now, clients cannot even refresh the token once logged out because
+    # the condition to verify the token equivalence in `refresh()` would fail.
     user.refresh_token_hash = _hash_token(secrets.token_urlsafe(32))
     user.prev_refresh_token_hash = None
     
@@ -389,7 +393,12 @@ async def reauthenticate(user: User, db: AsyncSession) -> str:
     may then only be used at the next interactive login, never to
     silently resurrect the session mid-flight.
     """
-    if not user.cgisessid or user.creds_enc is None:
+    # If the user has no `CGISESSID` which means it got cleared out after logout() then just raise KohaSessionExpired
+    if not user.cgisessid:
+        raise KohaSessionExpired()
+
+    # If there are no saved credentials, then raise KohaSessionExpired
+    if user.creds_enc is None:
         raise KohaSessionExpired()
 
     password = decrypt_password(user.creds_enc)
