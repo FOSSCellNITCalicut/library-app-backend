@@ -19,6 +19,11 @@ class KohaServerError(KohaError):
     """Raised when Koha returns a 5xx response."""
 
 
+def default_api_base_url(base_url: str) -> str:
+    parts = urlsplit(base_url)
+    return urlunsplit((parts.scheme, parts.netloc, "/api/v1", "", ""))
+
+
 def default_token_url(base_url: str) -> str:
     """`<origin of KOHA_BASE_URL>/api/v1/oauth/token`.
 
@@ -33,8 +38,12 @@ def default_token_url(base_url: str) -> str:
 class KohaClient:
     def __init__(self):
         self.base_url = settings.KOHA_BASE_URL
-        self.token_url = settings.KOHA_OAUTH_TOKEN_URL or default_token_url(
+        configured_api_base = settings.KOHA_API_BASE_URL.rstrip("/")
+        self.api_base_url = configured_api_base or default_api_base_url(
             settings.KOHA_BASE_URL
+        )
+        self.token_url = settings.KOHA_OAUTH_TOKEN_URL or default_token_url(
+            self.api_base_url
         )
 
         self.client = httpx.AsyncClient(
@@ -272,8 +281,8 @@ class KohaClient:
     async def checkout(self, patron_id: int, external_id: str, library: str):
         """Check out an item to a patron through Koha."""
         try:
-            response =  await self._post(
-                "/checkouts",
+            response = await self._post(
+                f"{self.api_base_url}/checkouts",
                 json={
                     "patron_id": patron_id,
                     "external_id": external_id,
@@ -284,7 +293,7 @@ class KohaClient:
             )
 
             response.raise_for_status()
-        
+
         except httpx.HTTPStatusError as e:
             logger.warning(
                 "HTTP %s Couldn't checkout book with external_id=%s",
@@ -297,8 +306,8 @@ class KohaClient:
 
     async def checkin(self, external_id: str, library: str):
         try:
-            response =  await self._post(
-                "/checkins",
+            response = await self._post(
+                f"{self.api_base_url}/checkins",
                 json={
                     "external_id": external_id,
                 },
@@ -308,7 +317,7 @@ class KohaClient:
             )
 
             response.raise_for_status()
-        
+
         except httpx.HTTPStatusError as e:
             logger.warning(
                 "HTTP %s Couldn't checkin book with external_id=%s",

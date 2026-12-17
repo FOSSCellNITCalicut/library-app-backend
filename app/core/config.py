@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     # Koha API Specific
     KOHA_BASE_URL: str = "https://opac.nitc.ac.in/api/v1/public"
+    KOHA_API_BASE_URL: str = ""
     KOHA_OPAC_URL: str = "https://opac.nitc.ac.in"  # base URL for opac-user.pl (CGI auth)
     KOHA_USERNAME: str | None = None
     KOHA_PASSWORD: str | None = None
