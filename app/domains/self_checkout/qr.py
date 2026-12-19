@@ -53,9 +53,10 @@ def validate_qr_payload(
     if current_ts - payload.issued_at > settings.SELF_CHECKOUT_QR_TTL_SECONDS:
         raise SelfCheckoutError(400, "qr_expired", "QR code has expired")
 
-    # If the kiosk's clock is running ahead of the server's clock (say by 2–5 seconds), 
-    # then at the moment the QR appears and the user scans it, the server's now is still behind 
-    # the kiosk's issued_at. Without the skew tolerance, the server wrong reject a legitimate,
+    # If the kiosk's clock is running ahead of the server's clock 
+    # (say by 2–5 seconds), then at the moment the QR appears and the user 
+    # scans it, the server's now is still behind the kiosk's issued_at. 
+    # Without the skew tolerance, the server wrong reject a legitimate, 
     # just-generated QR as "from the future".
     if payload.issued_at > current_ts + skew:
         raise SelfCheckoutError(400, "invalid_qr_payload", "QR timestamp is in the future")
