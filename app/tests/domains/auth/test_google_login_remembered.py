@@ -16,37 +16,9 @@ from app.domains.auth import service
 from app.domains.auth.crypto import decrypt_password, encrypt_password
 from app.domains.auth.errors import KohaAuthError
 
-ROLL_NO = "B23CS001"
+ROLL_NO = "B24CS001"
 STORED_PASSWORD = "stored-secret"
-STUDENT_EMAIL = "alex_B23CS001@nitc.ac.in"
-
-
-class _Result:
-    def __init__(self, user):
-        self._user = user
-
-    def scalar_one_or_none(self):
-        return self._user
-
-
-class _FakeDb:
-    """Every select returns the same user row (linked == existing here)."""
-
-    def __init__(self, user):
-        self.user = user
-        self.commits = 0
-
-    async def execute(self, _query):
-        return _Result(self.user)
-
-    async def commit(self):
-        self.commits += 1
-
-    async def rollback(self):
-        pass
-
-    def add(self, user):
-        self.added = user
+STUDENT_EMAIL = "alex_b24cs001@nitc.ac.in"
 
 
 def _student_user(creds_enc):
@@ -55,7 +27,7 @@ def _student_user(creds_enc):
         emp_id=None,
         cgisessid="",
         name="Test User",
-        email="alex@nitc.ac.in",
+        email=STUDENT_EMAIL,
         google_sub="google-sub-1",
         is_google_verified=True,
         user_type="student",
@@ -80,16 +52,18 @@ def _verify_student(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_remembered_password_logs_in_without_prompt(_encryption_key, monkeypatch):
+async def test_remembered_password_logs_in_without_prompt(
+    _encryption_key, monkeypatch, fake_db
+):
     user = _student_user(encrypt_password(STORED_PASSWORD))
-    db = _FakeDb(user)
+    db = fake_db(user)
     _verify_student(monkeypatch)
 
     attempts: list[tuple[str, str]] = []
 
     async def _fake_koha_login(koha_user_id, password):
         attempts.append((koha_user_id, password))
-        return "new-session", SimpleNamespace(name="Test User", email="alex@nitc.ac.in")
+        return "new-session", SimpleNamespace(name="Test User", email=STUDENT_EMAIL)
 
     monkeypatch.setattr(service, "_koha_login", _fake_koha_login)
 
@@ -108,10 +82,10 @@ async def test_remembered_password_logs_in_without_prompt(_encryption_key, monke
 
 @pytest.mark.asyncio
 async def test_stale_remembered_password_asks_for_password_and_is_cleared(
-    _encryption_key, monkeypatch
+    _encryption_key, monkeypatch, fake_db
 ):
     user = _student_user(encrypt_password(STORED_PASSWORD))
-    db = _FakeDb(user)
+    db = fake_db(user)
     _verify_student(monkeypatch)
 
     attempts: list[str] = []
@@ -134,9 +108,9 @@ async def test_stale_remembered_password_asks_for_password_and_is_cleared(
 
 
 @pytest.mark.asyncio
-async def test_no_remembered_password_uses_roll_number_default(monkeypatch):
+async def test_no_remembered_password_uses_roll_number_default(monkeypatch, fake_db):
     user = _student_user(creds_enc=None)
-    db = _FakeDb(user)
+    db = fake_db(user)
     _verify_student(monkeypatch)
 
     attempts: list[str] = []
@@ -145,11 +119,11 @@ async def test_no_remembered_password_uses_roll_number_default(monkeypatch):
         attempts.append(password)
         if password != ROLL_NO:
             raise KohaAuthError()
-        return "new-session", SimpleNamespace(name="Test User", email="alex@nitc.ac.in")
+        return "new-session", SimpleNamespace(name="Test User", email=STUDENT_EMAIL)
 
     monkeypatch.setattr(service, "_koha_login", _fake_koha_login)
 
-    access, refresh, _returned = await service.google_login(
+    access, refresh, _ = await service.google_login(
         id_token="whatever", emp_id=None, password=None, remember_me=False, db=db
     )
 
@@ -159,8 +133,10 @@ async def test_no_remembered_password_uses_roll_number_default(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_faculty_without_password_still_gets_428(monkeypatch):
-    db = _FakeDb(None)
+async def test_faculty_without_password_still_gets_428(monkeypatch, fake_db):
+    db = fake_db(None)
+
+    # Passing `_token` to the `verify_google_id_token` function
     monkeypatch.setattr(
         service,
         "verify_google_id_token",

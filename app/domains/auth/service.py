@@ -312,6 +312,8 @@ async def refresh(refresh_token_str: str, db: AsyncSession) -> tuple[str, str]:
         return new_access_token, new_refresh_token
 
     # NOTE: Only evaluates to true in cases of access token hijacking
+    # This would instantly revoke user sessions from all devices since because 
+    # this backend application only stores one active session per user row.
     if user.prev_refresh_token_hash and _verify_token_hash(jti, user.prev_refresh_token_hash):
         # The token we just rotated away came back: treat it as reuse and revoke the session.
         logger.warning("Refresh token reuse detected for roll_no=%s -- revoking session", roll_no)
@@ -408,12 +410,14 @@ async def reauthenticate(user: User, db: AsyncSession) -> str:
         # Drop them so we don't keep retrying a doomed re-auth.
         user.creds_enc = None
         await db.commit()
+        
         raise KohaSessionExpired() from exc
 
     user.cgisessid = cgisessid
     user.name = account.name
     user.email = account.email
     await db.commit()
+    
     return cgisessid
 
 
