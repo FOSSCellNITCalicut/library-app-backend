@@ -3,37 +3,23 @@
 import asyncio
 
 import httpx
+import pytest
 
 from app.core.config import settings
-from app.integrations.koha.client import (
-    KohaClient,
-    default_api_base_url,
-    default_token_url,
-)
+from app.integrations.koha.client import KohaClient, _absolute_api_url
 
 
 def _run(coro):
     return asyncio.run(coro)
 
 
-def test_default_api_base_url_uses_origin_of_base_url():
+def test_absolute_api_url_uses_origin_of_base_url():
     assert (
-        default_api_base_url("https://opac.example.org/api/v1/public")
-        == "https://opac.example.org/api/v1"
-    )
-    assert (
-        default_api_base_url("http://4.240.109.33:7002/api/v1/public")
-        == "http://4.240.109.33:7002/api/v1"
-    )
-
-
-def test_default_token_url_uses_origin_of_base_url():
-    assert (
-        default_token_url("https://opac.example.org/api/v1/public")
+        _absolute_api_url("https://opac.example.org/api/v1/public", "/api/v1/oauth/token")
         == "https://opac.example.org/api/v1/oauth/token"
     )
     assert (
-        default_token_url("http://4.240.109.33:7002/api/v1/public")
+        _absolute_api_url("http://4.240.109.33:7002/api/v1/public", "/api/v1/oauth/token")
         == "http://4.240.109.33:7002/api/v1/oauth/token"
     )
 
@@ -41,14 +27,15 @@ def test_default_token_url_uses_origin_of_base_url():
 class FakeKoha:
     """Minimal Koha: a token endpoint plus a public endpoint that needs auth."""
 
-    def __init__(self, *, anonymous_allowed: bool = False, reject_tokens=()):
-        self.anonymous_allowed = anonymous_allowed
+    def __init__(self, *, reject_tokens=()):
         self.reject_tokens = set(reject_tokens)
         self.token_requests = 0
         self.authorization_headers: list[str | None] = []
         self.request_body: dict[str, str] = {}
+        self.paths: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
+        self.paths.append(request.url.path)
         if request.url.path == "/api/v1/oauth/token":
             self.token_requests += 1
             body = dict(
@@ -63,7 +50,7 @@ class FakeKoha:
 
         auth = request.headers.get("authorization")
         self.authorization_headers.append(auth)
-        if auth is None and not self.anonymous_allowed:
+        if auth is None:
             return httpx.Response(401, json={"error": "Authentication failure."})
         if auth and auth.removeprefix("Bearer ") in self.reject_tokens:
             return httpx.Response(401, json={"error": "Authentication failure."})
@@ -117,24 +104,31 @@ def test_rejected_token_is_refreshed_and_request_retried(monkeypatch):
     assert fake.token_requests == 1
 
 
-def test_no_header_when_credentials_are_not_configured(monkeypatch):
+def test_raises_when_oauth_credentials_are_not_configured(monkeypatch):
+    """Without OAuth credentials the client must fail loudly instead of
+    silently making an anonymous request."""
     monkeypatch.setattr(settings, "KOHA_OAUTH_CLIENT_ID", None)
     monkeypatch.setattr(settings, "KOHA_OAUTH_CLIENT_SECRET", None)
-    fake = FakeKoha(anonymous_allowed=True)
+    fake = FakeKoha()
     client = fake.client()
     try:
-        assert _run(client.get_items(page=2)) == [{"item_id": 1}]
+        with pytest.raises(
+            RuntimeError, match="Koha OAuth credentials are not configured"
+        ):
+            _run(client.get_items(page=2))
     finally:
         _run(client.aclose())
 
     assert fake.token_requests == 0
-    assert fake.authorization_headers == [None]
+    assert fake.authorization_headers == []
+    assert fake.paths == []
 
 
-def test_broken_token_endpoint_does_not_crash_the_client(monkeypatch):
-    """A 400 from /oauth/token must not stop the sync workers."""
+def test_broken_token_endpoint_raises_instead_of_anonymous_fallback(monkeypatch):
+    """A 400 from /oauth/token must surface as an error instead of
+    silently proceeding with an anonymous request."""
     _use_credentials(monkeypatch)
-    fake = FakeKoha(anonymous_allowed=True)
+    fake = FakeKoha()
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/oauth/token":
@@ -147,78 +141,59 @@ def test_broken_token_endpoint_does_not_crash_the_client(monkeypatch):
         transport=httpx.MockTransport(handler), base_url=settings.KOHA_BASE_URL
     )
     try:
-        assert _run(client.get_items(page=1)) == [{"item_id": 1}]
+        with pytest.raises(RuntimeError, match="Failed to obtain Koha access token"):
+            _run(client.get_items(page=1))
     finally:
         _run(client.aclose())
 
     assert fake.token_requests == 1
-    assert fake.authorization_headers == [None]
+    assert fake.authorization_headers == []
 
 
-def test_checkout_books_live():
-    checkouts = [
-        (56, "83885"),
-        (57, "BB5135"),
-        (58, "MS128"),
-        (55, "19679"),
-    ]
-
-    async def run():
-        client = KohaClient()
-        failures = []
-        try:
-            # comment out the checking loop to verify in koha admin page after checkout test
-
-            #checkout all the above books
-            for patron_id, external_id in checkouts:
-                result = await client.checkout(patron_id, external_id, "LIB")
-                print(f"patron_id={patron_id} external_id={external_id}: {result}")
-                if not isinstance(result, dict) or not result.get("checkout_id"):
-                    failures.append((patron_id, external_id, result))
-
-            #checkin back
-            for patron_id, external_id in checkouts:
-                            result = await client.checkin(external_id, "LIB")
-                            print(f"patron_id={patron_id} external_id={external_id}: {result}")
-                            if not isinstance(result, dict) or not result.get("checkin_id"):
-                                failures.append((patron_id, external_id, result))
-        finally:
-            await client.aclose()
-
-        assert not failures, f"Failed checkouts: {failures}"
-
-    _run(run())
-
-
-def test_configured_api_base_url_overrides_derived_base(monkeypatch):
+def test_checkout_posts_outside_public_namespace(monkeypatch):
+    """Checkouts are a staff endpoint: POST /api/v1/checkouts, not
+    /api/v1/public/checkouts (which the public base_url would produce)."""
     _use_credentials(monkeypatch)
     monkeypatch.setattr(
-        settings, "KOHA_API_BASE_URL", "https://api.example.org/api/v1/"
+        settings, "KOHA_BASE_URL", "https://opac.example.org/api/v1/public"
     )
-    seen: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/v1/oauth/token":
-            return httpx.Response(
-                200,
-                json={
-                    "access_token": "token-1",
-                    "token_type": "Bearer",
-                    "expires_in": 3600,
-                },
-            )
-        seen.append(request)
-        return httpx.Response(201, json={"ok": True})
-
-    client = KohaClient()
-    client.client = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url=settings.KOHA_BASE_URL
-    )
+    fake = FakeKoha()
+    client = fake.client()
     try:
-        assert _run(client.checkout(56, "83885", "LIB")) == {"ok": True}
+        _run(client.checkout(patron_id=55, external_id="83885", library="MAIN"))
     finally:
         _run(client.aclose())
 
-    assert client.api_base_url == "https://api.example.org/api/v1"
-    assert client.token_url == "https://api.example.org/api/v1/oauth/token"
-    assert str(seen[0].url) == "https://api.example.org/api/v1/checkouts"
+    assert "/api/v1/checkouts" in fake.paths
+    assert "/api/v1/public/checkouts" not in fake.paths
+
+
+def test_checkin_posts_outside_public_namespace(monkeypatch):
+    _use_credentials(monkeypatch)
+    monkeypatch.setattr(
+        settings, "KOHA_BASE_URL", "https://opac.example.org/api/v1/public"
+    )
+    fake = FakeKoha()
+    client = fake.client()
+    try:
+        _run(client.checkin(external_id="83885", library="MAIN"))
+    finally:
+        _run(client.aclose())
+
+    assert "/api/v1/checkins" in fake.paths
+    assert "/api/v1/public/checkins" not in fake.paths
+
+
+def test_get_items_still_uses_public_namespace(monkeypatch):
+    _use_credentials(monkeypatch)
+    monkeypatch.setattr(
+        settings, "KOHA_BASE_URL", "https://opac.example.org/api/v1/public"
+    )
+    fake = FakeKoha()
+    client = fake.client()
+    try:
+        assert _run(client.get_items(page=1)) == [{"item_id": 1}]
+    finally:
+        _run(client.aclose())
+
+    assert "/api/v1/public/items" in fake.paths

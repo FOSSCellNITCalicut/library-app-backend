@@ -19,32 +19,29 @@ class KohaServerError(KohaError):
     """Raised when Koha returns a 5xx response."""
 
 
-def default_api_base_url(base_url: str) -> str:
-    parts = urlsplit(base_url)
-    return urlunsplit((parts.scheme, parts.netloc, "/api/v1", "", ""))
-
-
-def default_token_url(base_url: str) -> str:
-    """`<origin of KOHA_BASE_URL>/api/v1/oauth/token`.
+def _absolute_api_url(base_url: str, path: str) -> str:
+    """`<origin of KOHA_BASE_URL>` + `path`.
 
     KOHA_BASE_URL is the public namespace, e.g.
     `https://opac.example.org/api/v1/public`, while Koha's OAuth2 token
-    endpoint lives at `https://opac.example.org/api/v1/oauth/token`.
+    endpoint and staff-only endpoints (checkouts/checkins) live outside
+    it, under `/api/v1/...` with no `/public` segment. Passing the
+    absolute URL to httpx bypasses the client's `base_url`, so the
+    `/public` prefix is not inherited.
     """
     parts = urlsplit(base_url)
-    return urlunsplit((parts.scheme, parts.netloc, "/api/v1/oauth/token", "", ""))
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
 class KohaClient:
     def __init__(self):
         self.base_url = settings.KOHA_BASE_URL
-        configured_api_base = settings.KOHA_API_BASE_URL.rstrip("/")
-        self.api_base_url = configured_api_base or default_api_base_url(
-            settings.KOHA_BASE_URL
-        )
-        self.token_url = settings.KOHA_OAUTH_TOKEN_URL or default_token_url(
-            self.api_base_url
-        )
+        self.token_url = settings.KOHA_OAUTH_TOKEN_URL or _absolute_api_url(settings.KOHA_BASE_URL, "/api/v1/oauth/token")
+
+        # Staff-only circulation endpoints live outside the public
+        # namespace: /api/v1/checkouts, not /api/v1/public/checkouts.
+        self.checkout_url = _absolute_api_url(settings.KOHA_BASE_URL, "/api/v1/checkouts")
+        self.checkin_url = _absolute_api_url(settings.KOHA_BASE_URL, "/api/v1/checkins")
 
         self.client = httpx.AsyncClient(
             base_url=settings.KOHA_BASE_URL,
@@ -281,8 +278,8 @@ class KohaClient:
     async def checkout(self, patron_id: int, external_id: str, library: str):
         """Check out an item to a patron through Koha."""
         try:
-            response = await self._post(
-                f"{self.api_base_url}/checkouts",
+            response =  await self._post(
+                self.checkout_url,
                 json={
                     "patron_id": patron_id,
                     "external_id": external_id,
@@ -293,7 +290,7 @@ class KohaClient:
             )
 
             response.raise_for_status()
-
+        
         except httpx.HTTPStatusError as e:
             logger.warning(
                 "HTTP %s Couldn't checkout book with external_id=%s",
@@ -306,8 +303,8 @@ class KohaClient:
 
     async def checkin(self, external_id: str, library: str):
         try:
-            response = await self._post(
-                f"{self.api_base_url}/checkins",
+            response =  await self._post(
+                self.checkin_url,
                 json={
                     "external_id": external_id,
                 },
@@ -317,7 +314,7 @@ class KohaClient:
             )
 
             response.raise_for_status()
-
+        
         except httpx.HTTPStatusError as e:
             logger.warning(
                 "HTTP %s Couldn't checkin book with external_id=%s",

@@ -10,15 +10,15 @@ from app.domains.auth.account_parser import (
     FineHistoryItem as _ParsedFineItem,
     HoldItem as _ParsedHoldItem,
 )
-from app.domains.auth.service import (
-    call_with_koha_retry,
+from app.domains.auth.koha_opac import (
     fetch_and_parse_account_page,
     fetch_and_parse_charges_page,
     fetch_and_parse_hold_form,
+    cancel_hold as koha_cancel_hold,
+    place_hold as koha_place_hold,
+    renew_book as koha_renew_book
 )
-from app.domains.auth.service import cancel_hold as koha_cancel_hold
-from app.domains.auth.service import place_hold as koha_place_hold
-from app.domains.auth.service import renew_book as koha_renew_book
+from app.domains.auth.service import call_with_koha_retry
 from app.domains.users.schemas import (
     AccountActivityResponse,
     BookStatusResponse,

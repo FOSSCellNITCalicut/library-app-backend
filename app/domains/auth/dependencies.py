@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.domains.auth.service import decode_token
+from app.domains.auth.tokens import decode_token
 
 _bearer = HTTPBearer()
 

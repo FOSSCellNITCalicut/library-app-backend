@@ -4,6 +4,9 @@ import re
 import logging
 
 from fastapi import HTTPException, status
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import Request
+from google.oauth2 import id_token
 
 from app.core.config import settings
 
@@ -37,16 +40,6 @@ def verify_google_id_token(token: str) -> dict:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Google sign-in is not configured on this server",
         )
-
-    try:
-        from google.auth.exceptions import GoogleAuthError
-        from google.auth.transport.requests import Request
-        from google.oauth2 import id_token
-    except ImportError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Google token verification is not available on this server",
-        ) from exc
 
     try:
         claims = id_token.verify_oauth2_token(
