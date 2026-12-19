@@ -15,6 +15,7 @@ import app.domains.books.models  # noqa: F401  registers tables with Base.metada
 import app.domains.sync.models  # noqa: F401
 import app.domains.users.models  # noqa: F401
 import app.domains.catalog.models #noqa: F401
+import app.domains.self_checkout.models  # noqa: F401
 
 import alembic_postgresql_enum # Import the package to ensure it registers the event listeners for handling Enum types
 

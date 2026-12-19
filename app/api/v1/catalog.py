@@ -7,6 +7,7 @@ from app.domains.books.repository import BooksRepository
 from app.domains.catalog.service import CatalogService
 from app.domains.catalog.schemas import CatalogBooksResponse
 
+
 router = APIRouter(prefix="/catalog",tags=["catalog"])
 
 def get_catalog_service(db: AsyncSession = Depends(get_db)) -> CatalogService:

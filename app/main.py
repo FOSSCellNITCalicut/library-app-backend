@@ -17,6 +17,8 @@ from app.workers.metadata_sync.worker import MetadataWorker
 from app.integrations.google_books.client import google_books_client
 from app.workers.enrichment.worker import GoogleBooksWorker
 from app.domains.auth.errors import register_koha_error_handlers
+from app.domains.self_checkout.errors import register_self_checkout_error_handlers
+from app.api.v1.router import router as api_router
 
 __version__ = "0.1.0"
 
@@ -103,6 +105,7 @@ app = FastAPI(
 )
 
 register_koha_error_handlers(app)
+register_self_checkout_error_handlers(app)
 
 
 def _parse_cors_origins(value: str) -> list[str]:
@@ -126,7 +129,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-from app.api.v1.router import router as api_router
 app.include_router(api_router)
 
 @app.get("/health")
