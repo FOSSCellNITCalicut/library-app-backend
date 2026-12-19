@@ -98,7 +98,7 @@ async def test_fresh_login_clears_reuse_evidence(monkeypatch, fake_db):
         assert access_token and refresh_token
         assert db.commits
         # A new account is db.add()ed; an existing row is updated in place.
-        saved = db.added if db.added is not None else existing
+        saved = db.added_user if db.added_user is not None else existing
         assert saved.prev_refresh_token_hash is None
         # And the freshly issued token is the one on record.
         new_jti = service.decode_token(refresh_token)["jti"]

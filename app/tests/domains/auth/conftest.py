@@ -20,7 +20,7 @@ class FakeDb:
 
     def __init__(self, user):
         self.user = user
-        self.added = None
+        self.added_user = None
         self.deleted = False
         self.commits = 0
 
@@ -31,7 +31,7 @@ class FakeDb:
         self.commits += 1
 
     def add(self, user):
-        self.added = user
+        self.added_user = user
 
     async def delete(self, _obj):
         self.deleted = True
