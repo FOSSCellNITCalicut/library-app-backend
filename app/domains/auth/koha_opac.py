@@ -175,6 +175,41 @@ async def _koha_login(roll_no: str, password: str) -> tuple[str, PatronAccount]:
 
     raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha is unreachable") from last_error
 
+async def _get_opac_page(url: str, cgisessid: str, roll_no: str) -> httpx.Response:
+    """GET a Koha OPAC page, raising on failure instead of returning empty data.
+
+    Raises KohaSessionExpired when Koha serves the login page (stale
+    CGISESSID) and HTTPException(502) when Koha is unreachable or returns an
+    unexpected status.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(url, cookies={"CGISESSID": cgisessid})
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Could not fetch %s from Koha for roll_no=%s", url, roll_no, exc_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha is unreachable"
+        ) from exc
+
+    if is_login_page(response.text):
+        raise KohaSessionExpired()
+
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Koha returned %s for %s (roll_no=%s)",
+            response.status_code, url, roll_no, exc_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha request failed"
+        ) from exc
+
+    return response
+
+
 async def get_patron_account(cgisessid: str, roll_no: str) -> PatronAccount:
     """
     GET the authenticated Koha OPAC user page and parse all user data.
@@ -183,24 +218,11 @@ async def get_patron_account(cgisessid: str, roll_no: str) -> PatronAccount:
     Raises KohaSessionExpired when Koha returns the login page instead of
     account data (stale CGISESSID). call_with_koha_retry() catches this and
     transparently re-authenticates before retrying.
+    
+    Raises HTTPException(502) if Koha is unreachable or returns an error.
     """
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(
-                _KOHA_LOGIN_URL,
-                cookies={"CGISESSID": cgisessid},
-            )
-        if is_login_page(response.text):
-            raise KohaSessionExpired()
-        return parse_account_page(response.text, roll_no)
-    except KohaSessionExpired:
-        raise
-    except Exception:
-        logger.warning(
-            "Could not fetch or parse account page from Koha for roll_no=%s",
-            roll_no, exc_info=True,
-        )
-        return PatronAccount(name=roll_no)
+    response = await _get_opac_page(_KOHA_LOGIN_URL, cgisessid, roll_no)
+    return parse_account_page(response.text, roll_no)
 
 async def get_patron_charges(cgisessid: str, roll_no: str) -> PatronAccount:
     """
@@ -211,24 +233,11 @@ async def get_patron_charges(cgisessid: str, roll_no: str) -> PatronAccount:
     Raises KohaSessionExpired when Koha returns the login page instead of
     account data (stale CGISESSID). call_with_koha_retry() catches this and
     transparently re-authenticates before retrying.
+    
+    Raises HTTPException(502) if Koha is unreachable or returns an error.
     """
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(
-                _KOHA_CHARGES_URL,
-                cookies={"CGISESSID": cgisessid},
-            )
-        if is_login_page(response.text):
-            raise KohaSessionExpired()
-        return parse_charges_page(response.text, roll_no)
-    except KohaSessionExpired:
-        raise
-    except Exception:
-        logger.warning(
-            "Could not fetch or parse charges page from Koha for roll_no=%s",
-            roll_no, exc_info=True,
-        )
-        return PatronAccount(name=roll_no, outstanding_fine=0.0, fine_history=[])
+    response = await _get_opac_page(_KOHA_CHARGES_URL, cgisessid, roll_no)
+    return parse_charges_page(response.text, roll_no)
 
 async def get_hold_form(cgisessid: str, roll_no: str, biblio_id: int) -> HoldFormData:
     """
