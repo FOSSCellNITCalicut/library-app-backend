@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, LargeBinary, Text, text
+from sqlalchemy import CheckConstraint, DateTime, Integer, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -22,25 +22,23 @@ class User(Base):
     # the stable, globally unique Koha identity used by existing API routes.
     emp_id: Mapped[str | None] = mapped_column(Text, unique=True, nullable=True)
 
-    # Koha OPAC session cookie -- used for backend-to-Koha requests, never sent to the client.
-    cgisessid: Mapped[str] = mapped_column(Text, nullable=False)
+    # Internal Koha patron ID used for REST patron/circulation endpoints.
+    koha_patron_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, index=True
+    )
+
     name: Mapped[str] = mapped_column(Text, nullable=False)
     email: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Google identity is permanently bound to one institutional account.
     google_sub: Mapped[str | None] = mapped_column(Text, unique=True, index=True, nullable=True)
-    is_google_verified: Mapped[bool] = mapped_column(
-        Boolean, default=False, server_default=text("false"), nullable=False
-    )
     user_type: Mapped[str] = mapped_column(
         Text, default="student", server_default="student", nullable=False
     )
-    last_verified_at: Mapped[datetime | None] = mapped_column(
+    # Timestamp of the last interactive Google login.
+    last_login_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-
-    # AES-GCM encrypted {roll_no, password} bytes. NULL when remember-me is not enabled.
-    creds_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
 
     # bcrypt hash of the current refresh token -- never the raw token.
     refresh_token_hash: Mapped[str] = mapped_column(Text, nullable=False)
