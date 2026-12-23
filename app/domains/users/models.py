@@ -1,9 +1,15 @@
+import enum
 from datetime import datetime, timezone
 
-from sqlalchemy import CheckConstraint, DateTime, Integer, Text
+from sqlalchemy import CheckConstraint, DateTime, Enum, Integer, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
+
+
+class UserType(str, enum.Enum):
+    STUDENT = "student"
+    FACULTY = "faculty"
 
 
 class User(Base):
@@ -32,8 +38,14 @@ class User(Base):
 
     # Google identity is permanently bound to one institutional account.
     google_sub: Mapped[str | None] = mapped_column(Text, unique=True, index=True, nullable=True)
-    user_type: Mapped[str] = mapped_column(
-        Text, default="student", server_default="student", nullable=False
+
+    # Passing values_callable makes sure SQLAlchemy uses the ENUM's value instead of default
+    # behaviour, i.e., member's name 
+    user_type: Mapped[UserType] = mapped_column(
+        Enum(UserType, values_callable=lambda obj: [e.value for e in obj], name="usertype"),
+        default=UserType.STUDENT,
+        server_default=UserType.STUDENT.value,
+        nullable=False,
     )
     # Timestamp of the last interactive Google login.
     last_login_at: Mapped[datetime | None] = mapped_column(
