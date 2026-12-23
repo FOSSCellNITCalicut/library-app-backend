@@ -112,7 +112,7 @@ def verify_qr_signature(payload: QrPayload, public_key: str) -> None:
 
 
 def _decode_key_material(value: str) -> bytes:
-    """Decode a standard base64 (padded or unpadded) Ed25519 key or signature."""
+    """Decode a standard or URL-safe base64 (padded or unpadded) Ed25519 key or signature."""
 
     value = value.strip()
     if not value:
@@ -124,6 +124,8 @@ def _decode_key_material(value: str) -> bytes:
 
     padded = value + "=" * (-len(value) % 4)
     try:
+        if "-" in padded or "_" in padded:
+            return base64.urlsafe_b64decode(padded)
         return base64.b64decode(padded, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise SelfCheckoutError(

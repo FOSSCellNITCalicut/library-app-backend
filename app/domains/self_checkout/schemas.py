@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -21,3 +22,18 @@ class QrPayload(BaseModel):
 
 class SelfCheckoutSessionRequest(BaseModel):
     qr_payload: QrPayload
+
+
+class DetectedBookItem(BaseModel):
+    barcode: str
+
+
+class SelfCheckoutSessionResponse(BaseModel):
+    session_id: str
+    user_id: str
+    kiosk_id: str
+    status: str
+    available_capacity: int
+    detected_books: list[DetectedBookItem]
+    created_at: datetime
+    expires_at: datetime
