@@ -251,7 +251,7 @@ async def google_login(
             "google_sub": google_sub,
             "is_google_verified": True,
             "user_type": user_type,
-            "last_verified_at": _now(),
+            "last_login_at": _now(),
         },
     )
 

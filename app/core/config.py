@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     
     KOHA_OAUTH_TIMEOUT_SECONDS: float = 10.0
     # Refresh the access token this many seconds before Koha expires it.
-    KOHA_OAUTH_CLOCK_SKEW_SECONDS: int = 60
+    KOHA_OAUTH_CLOCK_SKEW_SECONDS: int = 30
 
     # Auth / JWT
     JWT_SECRET_KEY: str  # required -- set in .env, never hardcode
