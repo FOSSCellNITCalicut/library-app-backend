@@ -5,15 +5,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import redis as _cache
 from app.domains.auth.account_parser import (
-    AccountPageData,
+    PatronAccount,
     CheckedOutBook as _ParsedBook,
     FineHistoryItem as _ParsedFineItem,
     HoldItem as _ParsedHoldItem,
 )
 from app.domains.auth.koha_opac import (
-    fetch_and_parse_account_page,
-    fetch_and_parse_charges_page,
-    fetch_and_parse_hold_form,
+    get_patron_account,
+    get_patron_charges,
+    get_hold_form,
     cancel_hold as koha_cancel_hold,
     place_hold as koha_place_hold,
     renew_book as koha_renew_book
@@ -44,12 +44,12 @@ logger = logging.getLogger(__name__)
 # Cache serialization helpers
 # ---------------------------------------------------------------------------
 
-def _account_to_dict(account: AccountPageData) -> dict:
+def _account_to_dict(account: PatronAccount) -> dict:
     return dataclasses.asdict(account)
 
 
-def _dict_to_account(data: dict) -> AccountPageData:
-    return AccountPageData(
+def _dict_to_account(data: dict) -> PatronAccount:
+    return PatronAccount(
         name=data["name"],
         email=data.get("email"),
         koha_patron_id=data.get("koha_patron_id"),
@@ -63,7 +63,7 @@ def _dict_to_account(data: dict) -> AccountPageData:
     )
 
 
-async def _store_account_cache(roll_no: str, account: AccountPageData) -> None:
+async def _store_account_cache(roll_no: str, account: PatronAccount) -> None:
     await _cache.set_json(_cache.account_key(roll_no), _account_to_dict(account), _cache.ACCOUNT_TTL)
     biblio_ids = [str(b.biblio_id) for b in account.checked_out_books]
     if biblio_ids:
@@ -74,7 +74,7 @@ async def _store_account_cache(roll_no: str, account: AccountPageData) -> None:
         await _cache.delete(_cache.borrowed_set_key(roll_no))
 
 
-async def _get_account_cache(roll_no: str) -> AccountPageData | None:
+async def _get_account_cache(roll_no: str) -> PatronAccount | None:
     data = await _cache.get_json(_cache.account_key(roll_no))
     if data is None:
         return None
@@ -85,11 +85,11 @@ async def _get_account_cache(roll_no: str) -> AccountPageData | None:
         return None
 
 
-async def _store_charges_cache(roll_no: str, account: AccountPageData) -> None:
+async def _store_charges_cache(roll_no: str, account: PatronAccount) -> None:
     await _cache.set_json(_cache.charges_key(roll_no), _account_to_dict(account), _cache.CHARGES_TTL)
 
 
-async def _get_charges_cache(roll_no: str) -> AccountPageData | None:
+async def _get_charges_cache(roll_no: str) -> PatronAccount | None:
     data = await _cache.get_json(_cache.charges_key(roll_no))
     if data is None:
         return None
@@ -112,7 +112,7 @@ async def _invalidate_user_cache(roll_no: str) -> None:
 # Response builders (shared between cache-hit and Koha-scrape paths)
 # ---------------------------------------------------------------------------
 
-def _build_user_me_response(roll_no: str, account: AccountPageData) -> UserMeResponse:
+def _build_user_me_response(roll_no: str, account: PatronAccount) -> UserMeResponse:
     return UserMeResponse(
         roll_no=roll_no,
         name=account.name,
@@ -133,7 +133,7 @@ def _build_user_me_response(roll_no: str, account: AccountPageData) -> UserMeRes
     )
 
 
-def _build_book_status(account: AccountPageData, biblio_id: int) -> BookStatusResponse:
+def _build_book_status(account: PatronAccount, biblio_id: int) -> BookStatusResponse:
     match = next((b for b in account.checked_out_books if b.biblio_id == biblio_id), None)
     if match is None:
         return BookStatusResponse(borrowed_by_current_user=False)
@@ -145,7 +145,7 @@ def _build_book_status(account: AccountPageData, biblio_id: int) -> BookStatusRe
     )
 
 
-def _build_holds_response(account: AccountPageData) -> HoldsResponse:
+def _build_holds_response(account: PatronAccount) -> HoldsResponse:
     return HoldsResponse(
         items=[
             HoldItem(
@@ -170,7 +170,7 @@ async def get_user_profile(roll_no: str, db: AsyncSession) -> UserMeResponse:
         return _build_user_me_response(roll_no, cached)
 
     async def _fetch(cgisessid: str) -> UserMeResponse:
-        account = await fetch_and_parse_account_page(cgisessid, roll_no)
+        account = await get_patron_account(cgisessid, roll_no)
         await _store_account_cache(roll_no, account)
         return _build_user_me_response(roll_no, account)
 
@@ -183,7 +183,7 @@ async def get_fines(roll_no: str, db: AsyncSession) -> FinesResponse:
         return FinesResponse(outstanding_fine=cached.outstanding_fine)
 
     async def _fetch(cgisessid: str) -> FinesResponse:
-        account = await fetch_and_parse_charges_page(cgisessid, roll_no)
+        account = await get_patron_charges(cgisessid, roll_no)
         await _store_charges_cache(roll_no, account)
         return FinesResponse(outstanding_fine=account.outstanding_fine)
 
@@ -202,7 +202,7 @@ async def get_fines_history(roll_no: str, db: AsyncSession) -> FineHistoryRespon
         )
 
     async def _fetch(cgisessid: str) -> FineHistoryResponse:
-        account = await fetch_and_parse_charges_page(cgisessid, roll_no)
+        account = await get_patron_charges(cgisessid, roll_no)
         await _store_charges_cache(roll_no, account)
         return FineHistoryResponse(
             items=[
@@ -226,7 +226,7 @@ async def get_account_activity(roll_no: str, db: AsyncSession) -> AccountActivit
         )
 
     async def _fetch(cgisessid: str) -> AccountActivityResponse:
-        account = await fetch_and_parse_charges_page(cgisessid, roll_no)
+        account = await get_patron_charges(cgisessid, roll_no)
         await _store_charges_cache(roll_no, account)
         return AccountActivityResponse(
             items=[
@@ -252,7 +252,7 @@ async def get_book_status(roll_no: str, biblio_id: int, db: AsyncSession) -> Boo
 
     # Slow path: scrape Koha and populate both caches.
     async def _fetch(cgisessid: str) -> BookStatusResponse:
-        account = await fetch_and_parse_account_page(cgisessid, roll_no)
+        account = await get_patron_account(cgisessid, roll_no)
         await _store_account_cache(roll_no, account)
         return _build_book_status(account, biblio_id)
 
@@ -261,7 +261,7 @@ async def get_book_status(roll_no: str, biblio_id: int, db: AsyncSession) -> Boo
 
 async def get_hold_form(roll_no: str, biblio_id: int, db: AsyncSession) -> HoldFormResponse:
     async def _fetch(cgisessid: str) -> HoldFormResponse:
-        form = await fetch_and_parse_hold_form(cgisessid, roll_no, biblio_id)
+        form = await get_hold_form(cgisessid, roll_no, biblio_id)
         return HoldFormResponse(
             biblio_id=biblio_id,
             holdable=form.holdable,
@@ -281,7 +281,7 @@ async def place_hold(
         # Use cached account for the duplicate-hold check; scrape if cache is cold.
         account = await _get_account_cache(roll_no)
         if account is None:
-            account = await fetch_and_parse_account_page(cgisessid, roll_no)
+            account = await get_patron_account(cgisessid, roll_no)
             await _store_account_cache(roll_no, account)
 
         if any(h.biblio_id == biblio_id for h in account.holds):
@@ -304,7 +304,7 @@ async def get_holds(roll_no: str, db: AsyncSession) -> HoldsResponse:
         return _build_holds_response(cached)
 
     async def _fetch(cgisessid: str) -> HoldsResponse:
-        account = await fetch_and_parse_account_page(cgisessid, roll_no)
+        account = await get_patron_account(cgisessid, roll_no)
         await _store_account_cache(roll_no, account)
         return _build_holds_response(account)
 

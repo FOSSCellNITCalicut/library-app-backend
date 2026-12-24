@@ -43,7 +43,7 @@ class HoldItem:
 
 
 @dataclass
-class AccountPageData:
+class PatronAccount:
     name: str
     email: Optional[str] = None
     koha_patron_id: Optional[str] = None
@@ -111,26 +111,26 @@ def is_login_page(html: str) -> bool:
     return soup.find(attrs={"id": "userid"}) is not None
 
 
-def parse_charges_page(html: str, roll_no: str) -> AccountPageData:
+def parse_charges_page(html: str, roll_no: str) -> PatronAccount:
     """
     Parse the Koha OPAC charges page (opac-account.pl).
-    Returns AccountPageData with outstanding_fine and fine_history populated.
+    Returns PatronAccount with outstanding_fine and fine_history populated.
     Other fields (name, email, checkouts) are left at defaults.
     """
     soup = BeautifulSoup(html, "lxml")
     outstanding_fine = _parse_outstanding_fine(soup, roll_no)
     fine_history = _parse_fine_history(soup, roll_no)
-    return AccountPageData(
+    return PatronAccount(
         name=roll_no,
         outstanding_fine=outstanding_fine,
         fine_history=fine_history,
     )
 
 
-def parse_account_page(html: str, roll_no: str) -> AccountPageData:
+def parse_account_page(html: str, roll_no: str) -> PatronAccount:
     """
     Parse the authenticated Koha OPAC account page (opac-user.pl).
-    Returns an AccountPageData with all extracted fields.
+    Returns an PatronAccount with all extracted fields.
     Logs warnings when expected elements are missing.
     """
     soup = BeautifulSoup(html, "lxml")
@@ -145,7 +145,7 @@ def parse_account_page(html: str, roll_no: str) -> AccountPageData:
     holds = _parse_holds(soup, roll_no)
     renewal_csrf_token = _parse_renewal_csrf_token(soup, roll_no)
 
-    return AccountPageData(
+    return PatronAccount(
         name=name,
         email=email,
         koha_patron_id=koha_patron_id,

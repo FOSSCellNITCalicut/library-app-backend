@@ -14,7 +14,7 @@ from fastapi import HTTPException, status
 
 from app.core.config import settings
 from app.domains.auth.account_parser import (
-    AccountPageData,
+    PatronAccount,
     HoldFormData,
     extract_csrf_token,
     is_login_page,
@@ -74,7 +74,7 @@ def _login_payload(roll_no: str, password: str, csrf_token: str | None) -> dict[
         payload["csrf_token"] = csrf_token
     return payload
 
-async def _koha_login(roll_no: str, password: str) -> tuple[str, AccountPageData]:
+async def _koha_login(roll_no: str, password: str) -> tuple[str, PatronAccount]:
     """
     POST credentials to Koha's OPAC login form.
 
@@ -90,7 +90,7 @@ async def _koha_login(roll_no: str, password: str) -> tuple[str, AccountPageData
     connection errors, timeouts, an unaccepted CSRF token, and 5xx responses.
     A 200 (wrong credentials) is a definitive answer and is never retried.
 
-    Returns (cgisessid, AccountPageData).
+    Returns (cgisessid, PatronAccount).
     Raises KohaAuthError on invalid credentials.
     Raises HTTPException(502) if Koha is unreachable after all retries.
     """
@@ -175,62 +175,71 @@ async def _koha_login(roll_no: str, password: str) -> tuple[str, AccountPageData
 
     raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha is unreachable") from last_error
 
-async def fetch_and_parse_account_page(cgisessid: str, roll_no: str) -> AccountPageData:
+async def _get_opac_page(url: str, cgisessid: str, roll_no: str) -> httpx.Response:
+    """GET a Koha OPAC page, raising on failure instead of returning empty data.
+
+    Raises KohaSessionExpired when Koha serves the login page (stale
+    CGISESSID) and HTTPException(502) when Koha is unreachable or returns an
+    unexpected status.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(url, cookies={"CGISESSID": cgisessid})
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Could not fetch %s from Koha for roll_no=%s", url, roll_no, exc_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha is unreachable"
+        ) from exc
+
+    if is_login_page(response.text):
+        raise KohaSessionExpired()
+
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Koha returned %s for %s (roll_no=%s)",
+            response.status_code, url, roll_no, exc_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="Koha request failed"
+        ) from exc
+
+    return response
+
+
+async def get_patron_account(cgisessid: str, roll_no: str) -> PatronAccount:
     """
     GET the authenticated Koha OPAC user page and parse all user data.
-    Returns AccountPageData with name, email, checkouts, fines, etc.
+    Returns PatronAccount with name, email, checkouts, fines, etc.
 
     Raises KohaSessionExpired when Koha returns the login page instead of
     account data (stale CGISESSID). call_with_koha_retry() catches this and
     transparently re-authenticates before retrying.
+    
+    Raises HTTPException(502) if Koha is unreachable or returns an error.
     """
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(
-                _KOHA_LOGIN_URL,
-                cookies={"CGISESSID": cgisessid},
-            )
-        if is_login_page(response.text):
-            raise KohaSessionExpired()
-        return parse_account_page(response.text, roll_no)
-    except KohaSessionExpired:
-        raise
-    except Exception:
-        logger.warning(
-            "Could not fetch or parse account page from Koha for roll_no=%s",
-            roll_no, exc_info=True,
-        )
-        return AccountPageData(name=roll_no)
+    response = await _get_opac_page(_KOHA_LOGIN_URL, cgisessid, roll_no)
+    return parse_account_page(response.text, roll_no)
 
-async def fetch_and_parse_charges_page(cgisessid: str, roll_no: str) -> AccountPageData:
+async def get_patron_charges(cgisessid: str, roll_no: str) -> PatronAccount:
     """
     GET the authenticated Koha OPAC charges page (opac-account.pl)
     and parse fine/charge data.
-    Returns AccountPageData with outstanding_fine and fine_history populated.
+    Returns PatronAccount with outstanding_fine and fine_history populated.
 
     Raises KohaSessionExpired when Koha returns the login page instead of
     account data (stale CGISESSID). call_with_koha_retry() catches this and
     transparently re-authenticates before retrying.
+    
+    Raises HTTPException(502) if Koha is unreachable or returns an error.
     """
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(
-                _KOHA_CHARGES_URL,
-                cookies={"CGISESSID": cgisessid},
-            )
-        if is_login_page(response.text):
-            raise KohaSessionExpired()
-        return parse_charges_page(response.text, roll_no)
-    except KohaSessionExpired:
-        raise
-    except Exception:
-        logger.warning(
-            "Could not fetch or parse charges page from Koha for roll_no=%s",
-            roll_no, exc_info=True,
-        )
-        return AccountPageData(name=roll_no, outstanding_fine=0.0, fine_history=[])
+    response = await _get_opac_page(_KOHA_CHARGES_URL, cgisessid, roll_no)
+    return parse_charges_page(response.text, roll_no)
 
-async def fetch_and_parse_hold_form(cgisessid: str, roll_no: str, biblio_id: int) -> HoldFormData:
+async def get_hold_form(cgisessid: str, roll_no: str, biblio_id: int) -> HoldFormData:
     """
     GET Koha's "place a hold" form for one biblio record (opac-reserve.pl).
     Returns the csrf_token and pickup branches needed to submit place_hold().
@@ -259,10 +268,10 @@ async def place_hold(cgisessid: str, roll_no: str, biblio_id: int, branch_code: 
     the form immediately before submitting rather than trusting a token the
     client cached from an earlier GET.
 
-    Raises KohaSessionExpired -- same contract as fetch_and_parse_hold_form.
+    Raises KohaSessionExpired -- same contract as get_hold_form.
     Returns (success, message).
     """
-    form = await fetch_and_parse_hold_form(cgisessid, roll_no, biblio_id)
+    form = await get_hold_form(cgisessid, roll_no, biblio_id)
     if not form.holdable:
         reason = form.unavailable_reason or "This item is not currently available for holds."
         return False, reason
@@ -335,10 +344,10 @@ async def cancel_hold(cgisessid: str, roll_no: str, reserve_id: str) -> tuple[bo
     HoldItem docstring), so this re-fetches the patron's current holds list
     to get a fresh one rather than trusting anything the client cached.
 
-    Raises KohaSessionExpired -- same contract as fetch_and_parse_account_page.
+    Raises KohaSessionExpired -- same contract as get_patron_account.
     Returns (success, message).
     """
-    account = await fetch_and_parse_account_page(cgisessid, roll_no)
+    account = await get_patron_account(cgisessid, roll_no)
     hold = next((h for h in account.holds if h.reserve_id == reserve_id), None)
     if hold is None or (not hold.csrf_token and not hold.legacy_form):
         return False, "Could not find that hold. It may already be cancelled."
@@ -379,10 +388,10 @@ async def renew_book(cgisessid: str, roll_no: str, issue_id: int) -> tuple[bool,
     also accepts that field, plus the OPAC origin and borrower number.
 
     Re-fetches the account page for a fresh token or legacy form context.
-    Raises KohaSessionExpired -- same contract as fetch_and_parse_account_page.
+    Raises KohaSessionExpired -- same contract as get_patron_account.
     Returns (success, message).
     """
-    account = await fetch_and_parse_account_page(cgisessid, roll_no)
+    account = await get_patron_account(cgisessid, roll_no)
     csrf_token = account.renewal_csrf_token
     if csrf_token:
         payload = {

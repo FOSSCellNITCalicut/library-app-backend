@@ -50,7 +50,8 @@ async def login_rate_limit(request: Request) -> None:
             headers={"Retry-After": str(retry_after)},
         )
 
-
+# If this is adjusted to `/auth/login` for the frontend,
+# then the 'auth' can be added as prefix at the router variable itself
 @router.post(
     "/login",
     response_model=LoginResponse,
