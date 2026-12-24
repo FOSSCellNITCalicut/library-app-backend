@@ -28,9 +28,24 @@ from app.domains.self_checkout.errors import SelfCheckoutError
 from app.domains.self_checkout.item_store import SessionItemStore
 from app.domains.self_checkout.models import Kiosk, SelfCheckoutSession
 from app.domains.self_checkout.nonce_store import NonceStore
-from app.domains.self_checkout.schemas import QrPayload
+from app.domains.self_checkout.schemas import QrPayload, SessionBookItem
 from app.domains.users.models import User
 from app.main import app
+
+
+@pytest.fixture(autouse=True)
+def _stub_koha_book_resolution(monkeypatch):
+    async def _fake_resolve(external_ids, db, **kwargs):
+        return [
+            SessionBookItem(
+                external_id=ext_id,
+                title=db.books_by_ext_id.get(ext_id, (None, []))[0],
+                authors=db.books_by_ext_id.get(ext_id, (None, []))[1],
+            )
+            for ext_id in external_ids
+        ]
+
+    monkeypatch.setattr(service, "resolve_books_from_koha", _fake_resolve)
 
 
 def _generate_kiosk_keys() -> tuple[Ed25519PrivateKey, str]:

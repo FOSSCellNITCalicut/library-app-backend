@@ -22,7 +22,7 @@ DB = Annotated[AsyncSession, Depends(get_db)]
     response_model=SelfCheckoutSessionResponse,
     status_code=status.HTTP_201_CREATED,
     responses={
-        400: {"description": "Invalid or expired QR payload"},
+        400: {"description": "Invalid or expired QR payload, or unknown/unsynced book identifier"},
         401: {"description": "Unauthenticated or expired identity verification"},
         403: {"description": "Kiosk or user is not eligible"},
         409: {"description": "Replayed QR payload or checkout limit reached"},

@@ -11,9 +11,9 @@ from app.core.config import settings
 from app.domains.auth.errors import KohaSessionExpired
 from app.domains.auth.koha_opac import get_patron_account
 from app.domains.auth.service import reauthenticate
-from app.domains.books.models import Book, BookCopy
 from app.domains.self_checkout.errors import SelfCheckoutError
 from app.domains.self_checkout.item_store import SessionItemStore, session_item_store
+from app.domains.self_checkout.koha_books import resolve_books_from_koha
 from app.domains.self_checkout.models import Kiosk, SelfCheckoutSession
 from app.domains.self_checkout.nonce_store import NonceStore, nonce_store
 from app.domains.self_checkout.qr import validate_qr_payload, verify_qr_signature
@@ -66,7 +66,7 @@ async def create_self_checkout_session(
 
     await nonces.consume(payload.reader_id, payload.nonce)
 
-    books = await _resolve_book_metadata(db, payload.items)
+    books = await resolve_books_from_koha(payload.items, db)
 
     session_id = secrets.token_urlsafe(32)
     expires_at = current_dt + timedelta(seconds=settings.SELF_CHECKOUT_SESSION_TTL_SECONDS)
@@ -145,29 +145,6 @@ def _assert_identity_is_eligible(user: User, *, now: datetime) -> None:
             "verification_expired",
             "User identity verification has expired",
         )
-
-
-async def _resolve_book_metadata(
-    db: AsyncSession, external_ids: list[str]
-) -> list[SessionBookItem]:
-    result = await db.execute(
-        select(BookCopy.external_id, Book.title, Book.authors)
-        .join(Book, BookCopy.biblio_id == Book.biblio_id)
-        .where(BookCopy.external_id.in_(external_ids))
-    )
-    by_ext_id: dict[str, tuple[str | None, list[str]]] = {}
-    for ext_id, title, authors in result.all():
-        if ext_id is not None and ext_id not in by_ext_id:
-            by_ext_id[ext_id] = (title, list(authors or []))
-
-    return [
-        SessionBookItem(
-            external_id=ext_id,
-            title=by_ext_id.get(ext_id, (None, []))[0],
-            authors=by_ext_id.get(ext_id, (None, []))[1],
-        )
-        for ext_id in external_ids
-    ]
 
 
 async def _fetch_loan_summary(
