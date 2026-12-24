@@ -1,11 +1,11 @@
 import asyncio
 import logging
 import time
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from app.core.config import settings
+from app.integrations.koha.urls import KohaEndpoints, KohaURLs
 
 
 logger = logging.getLogger(__name__)
@@ -19,34 +19,10 @@ class KohaServerError(KohaError):
     """Raised when Koha returns a 5xx response."""
 
 
-def _absolute_api_url(base_url: str, path: str) -> str:
-    """`<origin of KOHA_BASE_URL>` + `path`.
-
-    KOHA_BASE_URL is the public namespace, e.g.
-    `https://opac.example.org/api/v1/public`, while Koha's OAuth2 token
-    endpoint and staff-only endpoints (checkouts/checkins) live outside
-    it, under `/api/v1/...` with no `/public` segment. Passing the
-    absolute URL to httpx bypasses the client's `base_url`, so the
-    `/public` prefix is not inherited.
-    """
-    parts = urlsplit(base_url)
-    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
-
-
 class KohaClient:
     def __init__(self):
-        self.base_url = settings.KOHA_BASE_URL
-        self.token_url = settings.KOHA_OAUTH_TOKEN_URL or _absolute_api_url(settings.KOHA_BASE_URL, "/api/v1/oauth/token")
-
-        # Staff-only circulation endpoints live outside the public
-        # namespace: /api/v1/checkouts, not /api/v1/public/checkouts.
-        self.checkout_url = _absolute_api_url(settings.KOHA_BASE_URL, "/api/v1/checkouts")
-        self.checkin_url = _absolute_api_url(settings.KOHA_BASE_URL, "/api/v1/checkins")
-
-        self.client = httpx.AsyncClient(
-            base_url=settings.KOHA_BASE_URL,
-            timeout=30,
-        )
+        self.urls = KohaURLs(settings.KOHA_BASE_URL)
+        self.client = httpx.AsyncClient(timeout=30)
 
         # OAuth2 client-credentials token cache (Koha issues 1-hour tokens).
         self._access_token: str | None = None
@@ -91,9 +67,10 @@ class KohaClient:
             if self._access_token and time.monotonic() < self._expires_at - skew:
                 return self._access_token
 
+            token_url = self.urls.api(KohaEndpoints.OAUTH_TOKEN)
             try:
                 response = await self.client.post(
-                    self.token_url,
+                    token_url,
                     data={
                         "grant_type": "client_credentials",
                         "client_id": settings.KOHA_OAUTH_CLIENT_ID,
@@ -106,7 +83,7 @@ class KohaClient:
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning(
                     "Could not fetch a Koha OAuth2 access token from %s: %s",
-                    self.token_url,
+                    token_url,
                     exc,
                 )
 
@@ -211,7 +188,7 @@ class KohaClient:
         """
         try:
             response = await self._get(
-                "/items",
+                self.urls.api(KohaEndpoints.ITEMS),
                 params={
                     "_page": page,
                     "_per_page": settings.ITEMS_PER_PAGE,
@@ -234,7 +211,7 @@ class KohaClient:
         """
         try:
             response = await self._get(
-                f"/biblios/{biblio_id}/items",
+                self.urls.api(KohaEndpoints.BIBLIO_ITEMS, biblio_id=biblio_id),
                 timeout=settings.KOHA_AVAILABILITY_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
@@ -260,7 +237,7 @@ class KohaClient:
         """
         try:
             response = await self._get(
-                f"/biblios/{biblio_id}",
+                self.urls.api(KohaEndpoints.BIBLIO, biblio_id=biblio_id),
                 headers={"Accept": "application/marc-in-json"},
             )
             response.raise_for_status()
@@ -279,7 +256,7 @@ class KohaClient:
         """Check out an item to a patron through Koha."""
         try:
             response =  await self._post(
-                self.checkout_url,
+                self.urls.api(KohaEndpoints.CHECKOUTS),
                 json={
                     "patron_id": patron_id,
                     "external_id": external_id,
@@ -304,7 +281,7 @@ class KohaClient:
     async def checkin(self, external_id: str, library: str):
         try:
             response =  await self._post(
-                self.checkin_url,
+                self.urls.api(KohaEndpoints.CHECKINS),
                 json={
                     "external_id": external_id,
                 },
