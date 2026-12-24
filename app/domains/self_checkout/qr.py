@@ -45,11 +45,6 @@ def validate_qr_payload(
             f"At most {settings.SELF_CHECKOUT_MAX_ITEMS} books may be scanned at once",
         )
 
-    if payload.expires_at <= payload.issued_at:
-        raise SelfCheckoutError(
-            400, "invalid_qr_payload", "QR expiry must be after issue time"
-        )
-
     current = now or datetime.now(timezone.utc)
     current_ts = int(current.timestamp())
     skew = settings.SELF_CHECKOUT_QR_CLOCK_SKEW_SECONDS
@@ -62,20 +57,8 @@ def validate_qr_payload(
     if payload.issued_at > current_ts + skew:
         raise SelfCheckoutError(400, "invalid_qr_payload", "QR timestamp is in the future")
 
-    # Sanity cap on claimed lifetime; guards against misconfigured kiosks.
-    if (
-        payload.expires_at - payload.issued_at
-        > settings.SELF_CHECKOUT_QR_MAX_TTL_SECONDS
-    ):
-        raise SelfCheckoutError(
-            400,
-            "invalid_qr_payload",
-            "QR validity window exceeds the maximum allowed lifetime",
-        )
-
-    # Expiry is signed by the kiosk and driven by its rotation window, not by
-    # a server-side TTL. At the exact expiry second the QR is already stale.
-    if current_ts >= payload.expires_at:
+    # Expiry is assumed server-side from issued_at; no expiry field is received from QR Payload.
+    if current_ts > payload.issued_at + settings.SELF_CHECKOUT_QR_TTL_SECONDS:
         raise SelfCheckoutError(400, "qr_expired", "QR code has expired")
 
     seen: set[str] = set()

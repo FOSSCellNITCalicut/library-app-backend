@@ -47,19 +47,15 @@ def _build_signed_qr(
     reader_id: str = "kiosk-01",
     items: list[str] | None = None,
     issued_at: int | None = None,
-    expires_at: int | None = None,
     nonce: str | None = None,
     version: int = 1,
     urlsafe_sig: bool = True,
 ) -> QrPayload:
-    issued = int(datetime.now(timezone.utc).timestamp()) if issued_at is None else issued_at
-    expires = issued + 5 if expires_at is None else expires_at
     fields = {
         "version": version,
         "reader_id": reader_id,
         "items": ["63000", "09034"] if items is None else items,
-        "issued_at": issued,
-        "expires_at": expires,
+        "issued_at": int(datetime.now(timezone.utc).timestamp()) if issued_at is None else issued_at,
         "nonce": secrets.token_urlsafe(16) if nonce is None else nonce,
     }
     canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -211,22 +207,13 @@ async def test_expired_qr_and_replay_rejected(monkeypatch):
     _mock_patron_account(monkeypatch)
 
     now_ts = int(now.timestamp())
-    qr_exp = _build_signed_qr(
-        priv,
-        reader_id="kiosk-01",
-        issued_at=now_ts - 5,
-        expires_at=now_ts,
-    )
+    expired_ts = now_ts - (settings.SELF_CHECKOUT_QR_TTL_SECONDS + 1)
+    qr_exp = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=expired_ts)
     with pytest.raises(SelfCheckoutError) as exc:
         await service.create_self_checkout_session(qr_exp, "B23CS001", db, now=now, item_store=SessionItemStore())
     assert exc.value.code == "qr_expired"
 
-    qr = _build_signed_qr(
-        priv,
-        reader_id="kiosk-01",
-        issued_at=now_ts,
-        expires_at=now_ts + 5,
-    )
+    qr = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=now_ts)
     await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore())
     with pytest.raises(SelfCheckoutError) as exc_replay:
         await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore())
@@ -235,7 +222,7 @@ async def test_expired_qr_and_replay_rejected(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_qr_expiry_follows_signed_rotation_window(monkeypatch):
+async def test_qr_expiry_uses_server_side_ttl(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
@@ -243,29 +230,22 @@ async def test_qr_expiry_follows_signed_rotation_window(monkeypatch):
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch)
 
-    now_ts = int(now.timestamp())
-    qr = _build_signed_qr(
-        priv,
-        reader_id="kiosk-01",
-        issued_at=now_ts,
-        expires_at=now_ts + 3,
-    )
+    qr = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=int(now.timestamp()))
     await service.create_self_checkout_session(
-        qr, "B23CS001", db, now=now + timedelta(seconds=2), item_store=SessionItemStore()
+        qr,
+        "B23CS001",
+        db,
+        now=now + timedelta(seconds=settings.SELF_CHECKOUT_QR_TTL_SECONDS),
+        item_store=SessionItemStore(),
     )
 
-    stale_qr = _build_signed_qr(
-        priv,
-        reader_id="kiosk-01",
-        issued_at=now_ts,
-        expires_at=now_ts + 3,
-    )
+    stale_qr = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=int(now.timestamp()))
     with pytest.raises(SelfCheckoutError) as exc:
         await service.create_self_checkout_session(
             stale_qr,
             "B23CS001",
             db,
-            now=now + timedelta(seconds=3),
+            now=now + timedelta(seconds=settings.SELF_CHECKOUT_QR_TTL_SECONDS + 1),
             item_store=SessionItemStore(),
         )
     assert exc.value.status_code == 400
@@ -273,7 +253,7 @@ async def test_qr_expiry_follows_signed_rotation_window(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_invalid_qr_validity_window_rejected(monkeypatch):
+async def test_future_qr_rejected(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
@@ -281,35 +261,14 @@ async def test_invalid_qr_validity_window_rejected(monkeypatch):
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch)
 
-    now_ts = int(now.timestamp())
-    invalid_windows = [
-        (now_ts, now_ts),
-        (now_ts, now_ts - 1),
-        (now_ts, now_ts + settings.SELF_CHECKOUT_QR_MAX_TTL_SECONDS + 1),
-    ]
-    for issued_at, expires_at in invalid_windows:
-        qr = _build_signed_qr(
-            priv,
-            reader_id="kiosk-01",
-            issued_at=issued_at,
-            expires_at=expires_at,
-        )
-        with pytest.raises(SelfCheckoutError) as exc:
-            await service.create_self_checkout_session(
-                qr, "B23CS001", db, now=now, item_store=SessionItemStore()
-            )
-        assert exc.value.status_code == 400
-        assert exc.value.code == "invalid_qr_payload"
-
-    future_qr = _build_signed_qr(
+    qr = _build_signed_qr(
         priv,
         reader_id="kiosk-01",
-        issued_at=now_ts + settings.SELF_CHECKOUT_QR_CLOCK_SKEW_SECONDS + 1,
-        expires_at=now_ts + settings.SELF_CHECKOUT_QR_CLOCK_SKEW_SECONDS + 5,
+        issued_at=int(now.timestamp()) + settings.SELF_CHECKOUT_QR_CLOCK_SKEW_SECONDS + 1,
     )
     with pytest.raises(SelfCheckoutError) as exc_future:
         await service.create_self_checkout_session(
-            future_qr, "B23CS001", db, now=now, item_store=SessionItemStore()
+            qr, "B23CS001", db, now=now, item_store=SessionItemStore()
         )
     assert exc_future.value.code == "invalid_qr_payload"
 
