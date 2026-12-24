@@ -1,32 +1,38 @@
 """Self-checkout request verification, eligibility checks, and session creation."""
 
 import secrets
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.domains.auth.errors import KohaSessionExpired
 from app.domains.auth.koha_opac import get_patron_account
 from app.domains.auth.service import reauthenticate
+from app.domains.books.models import Book, BookCopy
 from app.domains.self_checkout.errors import SelfCheckoutError
 from app.domains.self_checkout.item_store import SessionItemStore, session_item_store
-from app.domains.self_checkout.models import ConsumedQrNonce, Kiosk, SelfCheckoutSession
+from app.domains.self_checkout.models import Kiosk, SelfCheckoutSession
+from app.domains.self_checkout.nonce_store import NonceStore, nonce_store
 from app.domains.self_checkout.qr import validate_qr_payload, verify_qr_signature
-from app.domains.self_checkout.schemas import QrPayload
+from app.domains.self_checkout.schemas import QrPayload, SessionBookItem
 from app.domains.users.models import User
 
 __all__ = [
+    "CreatedSelfCheckoutSession",
     "create_self_checkout_session",
 ]
 
 
-def _ensure_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+@dataclass(frozen=True)
+class CreatedSelfCheckoutSession:
+    session: SelfCheckoutSession
+    books: list[SessionBookItem]
+    maximum_loans: int
+    current_loans: int
+    available_capacity: int
 
 
 async def create_self_checkout_session(
@@ -36,9 +42,10 @@ async def create_self_checkout_session(
     *,
     now: datetime | None = None,
     item_store: SessionItemStore = session_item_store,
-) -> SelfCheckoutSession:
+    nonces: NonceStore = nonce_store,
+) -> CreatedSelfCheckoutSession:
     """Verify QR payload, check user eligibility & capacity, consume nonce, and create session."""
-    current_dt = _ensure_utc(now) if now is not None else datetime.now(timezone.utc)
+    current_dt = now or datetime.now(timezone.utc)
 
     validate_qr_payload(payload, now=current_dt)
 
@@ -57,7 +64,9 @@ async def create_self_checkout_session(
             "The patron has no remaining checkout capacity",
         )
 
-    await _consume_nonce(db, payload.reader_id, payload.nonce, consumed_at=current_dt)
+    await nonces.consume(payload.reader_id, payload.nonce)
+
+    books = await _resolve_book_metadata(db, payload.items)
 
     session_id = secrets.token_urlsafe(32)
     expires_at = current_dt + timedelta(seconds=settings.SELF_CHECKOUT_SESSION_TTL_SECONDS)
@@ -82,7 +91,13 @@ async def create_self_checkout_session(
         expires_at=expires_at,
     )
 
-    return session_row
+    return CreatedSelfCheckoutSession(
+        session=session_row,
+        books=books,
+        maximum_loans=loan_limit,
+        current_loans=loan_count,
+        available_capacity=available_capacity,
+    )
 
 
 async def _load_kiosk(db: AsyncSession, reader_id: str) -> Kiosk:
@@ -124,8 +139,7 @@ def _assert_identity_is_eligible(user: User, *, now: datetime) -> None:
             "User identity verification is missing or expired",
         )
 
-    verification_age = now - _ensure_utc(user.last_verified_at)
-    if verification_age > timedelta(days=settings.USER_VERIFICATION_TTL_DAYS):
+    if now - user.last_verified_at > timedelta(days=settings.USER_VERIFICATION_TTL_DAYS):
         raise SelfCheckoutError(
             401,
             "verification_expired",
@@ -133,28 +147,27 @@ def _assert_identity_is_eligible(user: User, *, now: datetime) -> None:
         )
 
 
-async def _consume_nonce(
-    db: AsyncSession,
-    reader_id: str,
-    nonce: str,
-    *,
-    consumed_at: datetime,
-) -> None:
-    stmt = (
-        pg_insert(ConsumedQrNonce)
-        .values(reader_id=reader_id, nonce=nonce, consumed_at=consumed_at)
-        .on_conflict_do_nothing(
-            index_elements=[ConsumedQrNonce.reader_id, ConsumedQrNonce.nonce]
-        )
-        .returning(ConsumedQrNonce.id)
+async def _resolve_book_metadata(
+    db: AsyncSession, external_ids: list[str]
+) -> list[SessionBookItem]:
+    result = await db.execute(
+        select(BookCopy.external_id, Book.title, Book.authors)
+        .join(Book, BookCopy.biblio_id == Book.biblio_id)
+        .where(BookCopy.external_id.in_(external_ids))
     )
-    result = await db.execute(stmt)
-    if result.scalar_one_or_none() is None:
-        raise SelfCheckoutError(
-            409,
-            "replayed_qr_payload",
-            "QR payload has already been consumed",
+    by_ext_id: dict[str, tuple[str | None, list[str]]] = {}
+    for ext_id, title, authors in result.all():
+        if ext_id is not None and ext_id not in by_ext_id:
+            by_ext_id[ext_id] = (title, list(authors or []))
+
+    return [
+        SessionBookItem(
+            external_id=ext_id,
+            title=by_ext_id.get(ext_id, (None, []))[0],
+            authors=by_ext_id.get(ext_id, (None, []))[1],
         )
+        for ext_id in external_ids
+    ]
 
 
 async def _fetch_loan_summary(

@@ -7,7 +7,6 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
-    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY
@@ -40,27 +39,6 @@ class Kiosk(Base):
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
-        server_default=text("now()"),
-        nullable=False,
-    )
-
-
-class ConsumedQrNonce(Base):
-    """Single-use QR nonces consumed during self-checkout session creation."""
-
-    __tablename__ = "consumed_qr_nonces"
-    __table_args__ = (
-        UniqueConstraint("reader_id", "nonce", name="uq_consumed_qr_nonces_reader_nonce"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    reader_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("kiosks.id", ondelete="CASCADE"), nullable=False
-    )
-    nonce: Mapped[str] = mapped_column(Text, nullable=False)
-    consumed_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
         server_default=text("now()"),
         nullable=False,
     )

@@ -1,4 +1,4 @@
-"""add kiosk is_active, consumed_qr_nonces, and self_checkout_sessions
+"""add kiosk is_active and self_checkout_sessions
 
 Revision ID: c8d9e0f1a2b3
 Revises: b7e8f9a0c1d2
@@ -22,17 +22,6 @@ def upgrade() -> None:
     op.add_column(
         "kiosks",
         sa.Column("is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
-    )
-
-    op.create_table(
-        "consumed_qr_nonces",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False),
-        sa.Column("reader_id", sa.Text(), nullable=False),
-        sa.Column("nonce", sa.Text(), nullable=False),
-        sa.Column("consumed_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.ForeignKeyConstraint(["reader_id"], ["kiosks.id"], ondelete="CASCADE"),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("reader_id", "nonce", name="uq_consumed_qr_nonces_reader_nonce"),
     )
 
     op.create_table(
@@ -60,5 +49,4 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_self_checkout_sessions_user_id", table_name="self_checkout_sessions")
     op.drop_table("self_checkout_sessions")
-    op.drop_table("consumed_qr_nonces")
     op.drop_column("kiosks", "is_active")

@@ -24,16 +24,22 @@ class SelfCheckoutSessionRequest(BaseModel):
     qr_payload: QrPayload
 
 
-class DetectedBookItem(BaseModel):
-    barcode: str
+class SessionBookItem(BaseModel):
+    external_id: str
+    title: str | None = None
+    authors: list[str] = Field(default_factory=list)
+
+
+class LoanInformation(BaseModel):
+    maximum_loans: int
+    current_loans: int
+    available_capacity: int
 
 
 class SelfCheckoutSessionResponse(BaseModel):
     session_id: str
-    user_id: str
-    kiosk_id: str
     status: str
-    available_capacity: int
-    detected_books: list[DetectedBookItem]
+    books: list[SessionBookItem]
+    loan_information: LoanInformation
     created_at: datetime
     expires_at: datetime

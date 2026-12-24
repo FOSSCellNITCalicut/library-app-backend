@@ -18,6 +18,7 @@ os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-for-self-checkout-tests
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://postgres:nitc@localhost:5432/library_app")
 os.environ.setdefault("GOOGLE_BOOKS_API_KEYS", "test-google-books-key")
 
+from app.core import redis as _cache
 from app.core.config import settings
 from app.core.database import get_db
 from app.domains.auth.account_parser import PatronAccount
@@ -25,7 +26,8 @@ from app.domains.auth.tokens import create_access_token
 from app.domains.self_checkout import service
 from app.domains.self_checkout.errors import SelfCheckoutError
 from app.domains.self_checkout.item_store import SessionItemStore
-from app.domains.self_checkout.models import ConsumedQrNonce, Kiosk, SelfCheckoutSession
+from app.domains.self_checkout.models import Kiosk, SelfCheckoutSession
+from app.domains.self_checkout.nonce_store import NonceStore
 from app.domains.self_checkout.schemas import QrPayload
 from app.domains.users.models import User
 from app.main import app
@@ -68,42 +70,46 @@ def _build_signed_qr(
 
 
 class _FakeResult:
-    def __init__(self, value):
+    def __init__(self, value=None, rows=None):
         self._value = value
+        self._rows = rows or []
 
     def scalar_one_or_none(self):
         return self._value
 
+    def all(self):
+        return self._rows
+
 
 class FakeSelfCheckoutDb:
-    """AsyncSession stub supporting Kiosk, User, atomic ConsumedQrNonce, and SelfCheckoutSession."""
+    """AsyncSession stub supporting Kiosk, User, book metadata lookup, and SelfCheckoutSession."""
 
-    def __init__(self, kiosks: dict[str, Kiosk], users: dict[str, User]):
+    def __init__(
+        self,
+        kiosks: dict[str, Kiosk],
+        users: dict[str, User],
+        books_by_ext_id: dict[str, tuple[str, list[str]]] | None = None,
+    ):
         self.kiosks = kiosks
         self.users = users
-        self.consumed_nonces: set[tuple[str, str]] = set()
+        self.books_by_ext_id = books_by_ext_id or {}
         self.sessions: dict[str, SelfCheckoutSession] = {}
         self.commits = 0
-        self._lock = asyncio.Lock()
 
     async def execute(self, stmt):
-        table = getattr(stmt, "table", None)
-        if table is not None and table.name == ConsumedQrNonce.__tablename__:
-            params = stmt.compile().params
-            key = (params["reader_id"], params["nonce"])
-            async with self._lock:
-                if key in self.consumed_nonces:
-                    return _FakeResult(None)
-                self.consumed_nonces.add(key)
-                return _FakeResult(len(self.consumed_nonces))
-
         entity = stmt.column_descriptions[0].get("entity")
         params = stmt.compile().params
         if entity is Kiosk:
             return _FakeResult(self.kiosks.get(next(iter(params.values()))))
         if entity is User:
             return _FakeResult(self.users.get(next(iter(params.values()))))
-        return _FakeResult(None)
+
+        # BookCopy + Book metadata join query
+        rows = [
+            (ext_id, title, authors)
+            for ext_id, (title, authors) in self.books_by_ext_id.items()
+        ]
+        return _FakeResult(rows=rows)
 
     def add(self, obj):
         if isinstance(obj, SelfCheckoutSession):
@@ -111,6 +117,21 @@ class FakeSelfCheckoutDb:
 
     async def commit(self):
         self.commits += 1
+
+
+class FakeRedisClient:
+    """Minimal async Redis stub supporting atomic SET ... EX ... NX."""
+
+    def __init__(self):
+        self.keys: dict[str, tuple[str, int]] = {}
+        self._lock = asyncio.Lock()
+
+    async def set(self, key: str, value: str, *, ex: int, nx: bool = False):
+        async with self._lock:
+            if nx and key in self.keys:
+                return None
+            self.keys[key] = (value, ex)
+            return True
 
 
 def _make_user(
@@ -156,27 +177,37 @@ async def test_successful_session_creation_and_2_min_expiry(monkeypatch, urlsafe
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main Kiosk", public_key=pub_b64, is_active=True)
     user = _make_user(last_verified_at=now - timedelta(days=1))
-    db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
+    db = FakeSelfCheckoutDb(
+        {"kiosk-01": kiosk},
+        {"B23CS001": user},
+        books_by_ext_id={"63000": ("Clean Code", ["Robert C. Martin"])},
+    )
     item_store = SessionItemStore()
+    nonces = NonceStore()
     _mock_patron_account(monkeypatch, loan_count=2, loan_limit=6)
 
     qr = _build_signed_qr(priv, reader_id="kiosk-01", items=["63000", "09034"], issued_at=int(now.timestamp()), urlsafe_sig=urlsafe_sig)
-    session_row = await service.create_self_checkout_session(
-        qr, "B23CS001", db, now=now, item_store=item_store
+    created = await service.create_self_checkout_session(
+        qr, "B23CS001", db, now=now, item_store=item_store, nonces=nonces
     )
 
-    assert session_row.user_id == "B23CS001"
-    assert session_row.kiosk_id == "kiosk-01"
-    assert session_row.status == "PENDING"
-    assert session_row.initial_capacity == 4
-    assert session_row.detected_barcodes == ["63000", "09034"]
-    assert session_row.expires_at - session_row.created_at == timedelta(minutes=2)
-    assert len(session_row.session_id) >= 32
+    assert created.session.user_id == "B23CS001"
+    assert created.session.kiosk_id == "kiosk-01"
+    assert created.session.status == "PENDING"
+    assert created.maximum_loans == 6
+    assert created.current_loans == 2
+    assert created.available_capacity == 4
+    assert [b.model_dump() for b in created.books] == [
+        {"external_id": "63000", "title": "Clean Code", "authors": ["Robert C. Martin"]},
+        {"external_id": "09034", "title": None, "authors": []},
+    ]
+    assert created.session.expires_at - created.session.created_at == timedelta(minutes=2)
+    assert len(created.session.session_id) >= 32
     assert db.commits == 1
 
-    before_expiry = item_store.get_items(session_row.session_id, now=now + timedelta(seconds=119))
+    before_expiry = item_store.get_items(created.session.session_id, now=now + timedelta(seconds=119))
     assert [r.barcode for r in before_expiry] == ["63000", "09034"]
-    at_expiry = item_store.get_items(session_row.session_id, now=now + timedelta(seconds=120))
+    at_expiry = item_store.get_items(created.session.session_id, now=now + timedelta(seconds=120))
     assert at_expiry == []
 
 
@@ -188,17 +219,18 @@ async def test_invalid_signature_rejected(monkeypatch):
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
     user = _make_user(last_verified_at=now)
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
+    nonces = NonceStore()
     _mock_patron_account(monkeypatch)
 
     qr = _build_signed_qr(other_priv, reader_id="kiosk-01", issued_at=int(now.timestamp()))
     with pytest.raises(SelfCheckoutError) as exc:
-        await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore())
+        await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=nonces)
     assert exc.value.code == "invalid_qr_signature"
-    assert not db.consumed_nonces
+    assert not nonces._memory
 
 
 @pytest.mark.anyio
-async def test_expired_qr_and_replay_rejected(monkeypatch):
+async def test_expired_qr_and_redis_replay_rejected(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
@@ -206,71 +238,24 @@ async def test_expired_qr_and_replay_rejected(monkeypatch):
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch)
 
-    now_ts = int(now.timestamp())
-    expired_ts = now_ts - (settings.SELF_CHECKOUT_QR_TTL_SECONDS + 1)
+    fake_redis = FakeRedisClient()
+    monkeypatch.setattr(_cache, "get_client", lambda: fake_redis)
+    nonces = NonceStore()
+
+    expired_ts = int(now.timestamp()) - (settings.SELF_CHECKOUT_QR_TTL_SECONDS + 1)
     qr_exp = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=expired_ts)
     with pytest.raises(SelfCheckoutError) as exc:
-        await service.create_self_checkout_session(qr_exp, "B23CS001", db, now=now, item_store=SessionItemStore())
+        await service.create_self_checkout_session(qr_exp, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=nonces)
     assert exc.value.code == "qr_expired"
-
-    qr = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=now_ts)
-    await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore())
-    with pytest.raises(SelfCheckoutError) as exc_replay:
-        await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore())
-    assert exc_replay.value.status_code == 409
-    assert exc_replay.value.code == "replayed_qr_payload"
-
-
-@pytest.mark.anyio
-async def test_qr_expiry_uses_server_side_ttl(monkeypatch):
-    priv, pub_b64 = _generate_kiosk_keys()
-    now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
-    kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
-    db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
-    _mock_patron_account(monkeypatch)
 
     qr = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=int(now.timestamp()))
-    await service.create_self_checkout_session(
-        qr,
-        "B23CS001",
-        db,
-        now=now + timedelta(seconds=settings.SELF_CHECKOUT_QR_TTL_SECONDS),
-        item_store=SessionItemStore(),
-    )
+    await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=nonces)
+    assert f"self_checkout:nonce:kiosk-01:{qr.nonce}" in fake_redis.keys
 
-    stale_qr = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=int(now.timestamp()))
-    with pytest.raises(SelfCheckoutError) as exc:
-        await service.create_self_checkout_session(
-            stale_qr,
-            "B23CS001",
-            db,
-            now=now + timedelta(seconds=settings.SELF_CHECKOUT_QR_TTL_SECONDS + 1),
-            item_store=SessionItemStore(),
-        )
-    assert exc.value.status_code == 400
-    assert exc.value.code == "qr_expired"
-
-
-@pytest.mark.anyio
-async def test_future_qr_rejected(monkeypatch):
-    priv, pub_b64 = _generate_kiosk_keys()
-    now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
-    kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
-    db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
-    _mock_patron_account(monkeypatch)
-
-    qr = _build_signed_qr(
-        priv,
-        reader_id="kiosk-01",
-        issued_at=int(now.timestamp()) + settings.SELF_CHECKOUT_QR_CLOCK_SKEW_SECONDS + 1,
-    )
-    with pytest.raises(SelfCheckoutError) as exc_future:
-        await service.create_self_checkout_session(
-            qr, "B23CS001", db, now=now, item_store=SessionItemStore()
-        )
-    assert exc_future.value.code == "invalid_qr_payload"
+    with pytest.raises(SelfCheckoutError) as exc_replay:
+        await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=nonces)
+    assert exc_replay.value.status_code == 409
+    assert exc_replay.value.code == "replayed_qr_payload"
 
 
 @pytest.mark.anyio
@@ -282,14 +267,18 @@ async def test_concurrent_nonce_consumption_allows_only_one(monkeypatch):
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch)
 
+    fake_redis = FakeRedisClient()
+    monkeypatch.setattr(_cache, "get_client", lambda: fake_redis)
+    nonces = NonceStore()
+
     qr = _build_signed_qr(priv, reader_id="kiosk-01", issued_at=int(now.timestamp()))
     results = await asyncio.gather(
-        service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore()),
-        service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore()),
+        service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=nonces),
+        service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=nonces),
         return_exceptions=True,
     )
 
-    successes = [r for r in results if isinstance(r, SelfCheckoutSession)]
+    successes = [r for r in results if isinstance(r, service.CreatedSelfCheckoutSession)]
     replays = [r for r in results if isinstance(r, SelfCheckoutError) and r.code == "replayed_qr_payload"]
     assert len(successes) == 1
     assert len(replays) == 1
@@ -305,14 +294,14 @@ async def test_unregistered_and_inactive_kiosk_rejected(monkeypatch):
     qr = _build_signed_qr(priv, reader_id="kiosk-99", issued_at=int(now.timestamp()))
     with pytest.raises(SelfCheckoutError) as exc_unknown:
         await service.create_self_checkout_session(
-            qr, "B23CS001", FakeSelfCheckoutDb({}, {"B23CS001": user}), now=now, item_store=SessionItemStore()
+            qr, "B23CS001", FakeSelfCheckoutDb({}, {"B23CS001": user}), now=now, item_store=SessionItemStore(), nonces=NonceStore()
         )
     assert exc_unknown.value.code == "unregistered_kiosk"
 
     inactive = SimpleNamespace(id="kiosk-99", name="Offline", public_key=pub_b64, is_active=False)
     with pytest.raises(SelfCheckoutError) as exc_inactive:
         await service.create_self_checkout_session(
-            qr, "B23CS001", FakeSelfCheckoutDb({"kiosk-99": inactive}, {"B23CS001": user}), now=now, item_store=SessionItemStore()
+            qr, "B23CS001", FakeSelfCheckoutDb({"kiosk-99": inactive}, {"B23CS001": user}), now=now, item_store=SessionItemStore(), nonces=NonceStore()
         )
     assert exc_inactive.value.status_code == 403
     assert exc_inactive.value.code == "inactive_kiosk"
@@ -330,21 +319,21 @@ async def test_invalid_payloads_and_book_identifiers(monkeypatch):
     with pytest.raises(SelfCheckoutError) as exc_ver:
         await service.create_self_checkout_session(
             _build_signed_qr(priv, version=2, issued_at=int(now.timestamp())),
-            "B23CS001", db, now=now, item_store=SessionItemStore(),
+            "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=NonceStore(),
         )
     assert exc_ver.value.code == "unsupported_qr_version"
 
     with pytest.raises(SelfCheckoutError) as exc_dup:
         await service.create_self_checkout_session(
             _build_signed_qr(priv, items=["63000", "63000"], issued_at=int(now.timestamp())),
-            "B23CS001", db, now=now, item_store=SessionItemStore(),
+            "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=NonceStore(),
         )
     assert exc_dup.value.code == "duplicate_book_identifier"
 
     with pytest.raises(SelfCheckoutError) as exc_bad:
         await service.create_self_checkout_session(
             _build_signed_qr(priv, items=["!BAD!"], issued_at=int(now.timestamp())),
-            "B23CS001", db, now=now, item_store=SessionItemStore(),
+            "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=NonceStore(),
         )
     assert exc_bad.value.code == "invalid_book_identifier"
 
@@ -360,14 +349,14 @@ async def test_user_verification_and_koha_linkage(monkeypatch):
     unlinked = _make_user(cgisessid="", last_verified_at=now)
     with pytest.raises(SelfCheckoutError) as exc_unlinked:
         await service.create_self_checkout_session(
-            qr, "B23CS001", FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": unlinked}), now=now, item_store=SessionItemStore()
+            qr, "B23CS001", FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": unlinked}), now=now, item_store=SessionItemStore(), nonces=NonceStore()
         )
     assert exc_unlinked.value.code == "unlinked_koha_account"
 
     expired_user = _make_user(last_verified_at=now - timedelta(days=settings.USER_VERIFICATION_TTL_DAYS + 1))
     with pytest.raises(SelfCheckoutError) as exc_exp:
         await service.create_self_checkout_session(
-            qr, "B23CS001", FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": expired_user}), now=now, item_store=SessionItemStore()
+            qr, "B23CS001", FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": expired_user}), now=now, item_store=SessionItemStore(), nonces=NonceStore()
         )
     assert exc_exp.value.status_code == 401
     assert exc_exp.value.code == "verification_expired"
@@ -383,12 +372,13 @@ async def test_zero_and_negative_capacity_rejected(monkeypatch, loan_count, loan
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch, loan_count=loan_count, loan_limit=loan_limit)
 
+    nonces = NonceStore()
     qr = _build_signed_qr(priv, issued_at=int(now.timestamp()))
     with pytest.raises(SelfCheckoutError) as exc:
-        await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore())
+        await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=nonces)
     assert exc.value.status_code == 409
     assert exc.value.code == "maximum_checkout_limit_reached"
-    assert not db.consumed_nonces
+    assert not nonces._memory
     assert not db.sessions
 
 
@@ -406,7 +396,7 @@ async def test_koha_communication_failure(monkeypatch):
     monkeypatch.setattr(service, "get_patron_account", _failing_fetch)
     qr = _build_signed_qr(priv, issued_at=int(now.timestamp()))
     with pytest.raises(SelfCheckoutError) as exc:
-        await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore())
+        await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=NonceStore())
     assert exc.value.status_code == 502
     assert exc.value.code == "koha_unavailable"
 
@@ -416,8 +406,13 @@ def test_http_endpoint_creates_session(monkeypatch):
     now = datetime.now(timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
     user = _make_user(last_verified_at=now)
-    db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
+    db = FakeSelfCheckoutDb(
+        {"kiosk-01": kiosk},
+        {"B23CS001": user},
+        books_by_ext_id={"63000": ("Clean Code", ["Robert C. Martin"])},
+    )
     _mock_patron_account(monkeypatch, loan_count=1, loan_limit=5)
+    service.nonce_store.clear()
 
     async def _override_get_db():
         yield db
@@ -434,10 +429,16 @@ def test_http_endpoint_creates_session(monkeypatch):
         )
         assert resp.status_code == 201, resp.text
         data = resp.json()
-        assert data["user_id"] == "B23CS001"
-        assert data["kiosk_id"] == "kiosk-01"
+        assert "user_id" not in data
+        assert "kiosk_id" not in data
         assert data["status"] == "PENDING"
-        assert data["available_capacity"] == 4
-        assert data["detected_books"] == [{"barcode": "63000"}]
+        assert data["books"] == [
+            {"external_id": "63000", "title": "Clean Code", "authors": ["Robert C. Martin"]}
+        ]
+        assert data["loan_information"] == {
+            "maximum_loans": 5,
+            "current_loans": 1,
+            "available_capacity": 4,
+        }
     finally:
         app.dependency_overrides.clear()

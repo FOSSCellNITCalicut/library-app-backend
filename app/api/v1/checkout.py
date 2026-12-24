@@ -7,7 +7,7 @@ from app.core.database import get_db
 from app.domains.auth.dependencies import get_current_user
 from app.domains.self_checkout import service
 from app.domains.self_checkout.schemas import (
-    DetectedBookItem,
+    LoanInformation,
     SelfCheckoutSessionRequest,
     SelfCheckoutSessionResponse,
 )
@@ -34,22 +34,21 @@ async def create_self_checkout_session(
     claims: Annotated[dict, Depends(get_current_user)],
     db: DB,
 ):
-    session_row = await service.create_self_checkout_session(
+    created = await service.create_self_checkout_session(
         payload=body.qr_payload,
         user_id=claims["sub"],
         db=db,
     )
 
     return SelfCheckoutSessionResponse(
-        session_id=session_row.session_id,
-        user_id=session_row.user_id,
-        kiosk_id=session_row.kiosk_id,
-        status=session_row.status,
-        available_capacity=session_row.initial_capacity,
-        detected_books=[
-            DetectedBookItem(barcode=barcode)
-            for barcode in session_row.detected_barcodes
-        ],
-        created_at=session_row.created_at,
-        expires_at=session_row.expires_at,
+        session_id=created.session.session_id,
+        status=created.session.status,
+        books=created.books,
+        loan_information=LoanInformation(
+            maximum_loans=created.maximum_loans,
+            current_loans=created.current_loans,
+            available_capacity=created.available_capacity,
+        ),
+        created_at=created.session.created_at,
+        expires_at=created.session.expires_at,
     )
