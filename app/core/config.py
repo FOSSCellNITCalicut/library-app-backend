@@ -54,7 +54,8 @@ class Settings(BaseSettings):
 
     # Self-checkout / kiosk QR verification
     USER_VERIFICATION_TTL_DAYS: int = 30
-    SELF_CHECKOUT_QR_TTL_SECONDS: int = 120
+    # Actual expiry comes from signed expires_at; caps buggy/misconfigured kiosk config.
+    SELF_CHECKOUT_QR_MAX_TTL_SECONDS: int = 10
     SELF_CHECKOUT_SESSION_TTL_SECONDS: int = 120
     SELF_CHECKOUT_QR_CLOCK_SKEW_SECONDS: int = 5
     SELF_CHECKOUT_MAX_ITEMS: int = 5 # I am not aware of the limit, set this @Adarsh-P-A
