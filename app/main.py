@@ -17,6 +17,7 @@ from app.workers.metadata_sync.worker import MetadataWorker
 from app.integrations.google_books.client import google_books_client
 from app.workers.enrichment.worker import GoogleBooksWorker
 from app.domains.auth.errors import register_koha_error_handlers
+from app.domains.patrons.errors import register_patron_error_handlers
 from app.domains.self_checkout.errors import register_self_checkout_error_handlers
 from app.api.v1.router import router as api_router
 
@@ -105,6 +106,7 @@ app = FastAPI(
 )
 
 register_koha_error_handlers(app)
+register_patron_error_handlers(app)
 register_self_checkout_error_handlers(app)
 
 
