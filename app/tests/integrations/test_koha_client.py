@@ -6,7 +6,8 @@ import httpx
 import pytest
 
 from app.core.config import settings
-from app.integrations.koha.client import KohaClient, _absolute_api_url
+from app.integrations.koha.client import KohaClient
+from app.integrations.koha.urls import absolute_api_url
 
 
 def _run(coro):
@@ -15,11 +16,11 @@ def _run(coro):
 
 def test_absolute_api_url_uses_origin_of_base_url():
     assert (
-        _absolute_api_url("https://opac.example.org/api/v1/public", "/api/v1/oauth/token")
+        absolute_api_url("https://opac.example.org/api/v1/public", "/api/v1/oauth/token")
         == "https://opac.example.org/api/v1/oauth/token"
     )
     assert (
-        _absolute_api_url("http://4.240.109.33:7002/api/v1/public", "/api/v1/oauth/token")
+        absolute_api_url("http://4.240.109.33:7002/api/v1/public", "/api/v1/oauth/token")
         == "http://4.240.109.33:7002/api/v1/oauth/token"
     )
 
@@ -60,7 +61,6 @@ class FakeKoha:
         client = KohaClient()
         client.client = httpx.AsyncClient(
             transport=httpx.MockTransport(self.handler),
-            base_url=settings.KOHA_BASE_URL,
         )
         return client
 
@@ -138,7 +138,7 @@ def test_broken_token_endpoint_raises_instead_of_anonymous_fallback(monkeypatch)
 
     client = KohaClient()
     client.client = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url=settings.KOHA_BASE_URL
+        transport=httpx.MockTransport(handler)
     )
     try:
         with pytest.raises(RuntimeError, match="Failed to obtain Koha access token"):
@@ -184,7 +184,7 @@ def test_checkin_posts_outside_public_namespace(monkeypatch):
     assert "/api/v1/public/checkins" not in fake.paths
 
 
-def test_get_items_still_uses_public_namespace(monkeypatch):
+def test_get_items_uses_authenticated_api_namespace(monkeypatch):
     _use_credentials(monkeypatch)
     monkeypatch.setattr(
         settings, "KOHA_BASE_URL", "https://opac.example.org/api/v1/public"
@@ -196,4 +196,5 @@ def test_get_items_still_uses_public_namespace(monkeypatch):
     finally:
         _run(client.aclose())
 
-    assert "/api/v1/public/items" in fake.paths
+    assert "/api/v1/items" in fake.paths
+    assert "/api/v1/public/items" not in fake.paths

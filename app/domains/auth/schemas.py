@@ -1,17 +1,9 @@
 from pydantic import BaseModel, Field
 
 
-class LoginRequest(BaseModel):
-    roll_no: str = Field(..., examples=["B23CS001"])
-    password: str = Field(..., min_length=1)
-    remember_me: bool = False
-
-
 class GoogleLoginRequest(BaseModel):
     id_token: str = Field(..., min_length=1)
     emp_id: str | None = None
-    password: str | None = None
-    remember_me: bool = False
 
 
 class UserInfo(BaseModel):
@@ -19,7 +11,6 @@ class UserInfo(BaseModel):
     name: str
     user_type: str = "student"
     emp_id: str | None = None
-    is_google_verified: bool = False
 
 
 class LoginResponse(BaseModel):
