@@ -44,6 +44,7 @@ class KohaEndpoints:
     ITEMS = f"{API_PREFIX}/items"
     BIBLIO = f"{API_PREFIX}/biblios/{{biblio_id}}"
     BIBLIO_ITEMS = f"{API_PREFIX}/biblios/{{biblio_id}}/items"
+    BIBLIO_PICKUP_LOCATIONS = f"{API_PREFIX}/biblios/{{biblio_id}}/pickup_locations"
 
 
 def absolute_api_url(base_url: str, path: str) -> str:
