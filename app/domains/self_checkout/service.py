@@ -8,9 +8,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.domains.auth.errors import KohaSessionExpired
-from app.domains.auth.koha_opac import get_patron_account
-from app.domains.auth.service import reauthenticate
+from app.domains.patrons import service as patron_service
+from app.domains.patrons.errors import PatronError
 from app.domains.self_checkout.errors import SelfCheckoutError
 from app.domains.self_checkout.item_store import SessionItemStore, session_item_store
 from app.domains.self_checkout.koha_books import resolve_books_from_koha
@@ -125,21 +124,24 @@ async def _load_user(db: AsyncSession, user_id: str) -> User:
 
 
 def _assert_identity_is_eligible(user: User, *, now: datetime) -> None:
-    if not user.cgisessid:
+    if not user.google_sub:
         raise SelfCheckoutError(
             403,
-            "unlinked_koha_account",
-            "User's Koha patron account is not linked or active",
+            "unverified_identity",
+            "A verified Google identity is required for self-checkout",
         )
 
-    if user.last_verified_at is None:
+    if user.last_login_at is None:
         raise SelfCheckoutError(
             401,
             "verification_expired",
             "User identity verification is missing or expired",
         )
 
-    if now - user.last_verified_at > timedelta(days=settings.USER_VERIFICATION_TTL_DAYS):
+    last_login_at = user.last_login_at
+    if last_login_at.tzinfo is None:
+        last_login_at = last_login_at.replace(tzinfo=timezone.utc)
+    if now - last_login_at > timedelta(days=settings.USER_VERIFICATION_TTL_DAYS):
         raise SelfCheckoutError(
             401,
             "verification_expired",
@@ -151,17 +153,13 @@ async def _fetch_loan_summary(
     user: User, db: AsyncSession
 ) -> tuple[int, int]:
     try:
-        account = await get_patron_account(user.cgisessid, user.roll_no)
-    except KohaSessionExpired:
-        cgisessid = await reauthenticate(user, db)
-        try:
-            account = await get_patron_account(cgisessid, user.roll_no)
-        except Exception as exc:
-            raise SelfCheckoutError(
-                502,
-                "koha_unavailable",
-                "Could not retrieve patron loan data from Koha",
-            ) from exc
+        account = await patron_service.get_patron_account(user.roll_no, db)
+    except PatronError as exc:
+        raise SelfCheckoutError(
+            403,
+            "unlinked_koha_account",
+            "User's Koha patron account is not linked or active",
+        ) from exc
     except Exception as exc:
         raise SelfCheckoutError(
             502,
@@ -169,7 +167,7 @@ async def _fetch_loan_summary(
             "Could not retrieve patron loan data from Koha",
         ) from exc
 
-    if account.loan_limit <= 0 or account.loan_count < 0:
+    if account.koha_patron_id is None or account.loan_limit <= 0 or account.loan_count < 0:
         raise SelfCheckoutError(
             502,
             "koha_unavailable",

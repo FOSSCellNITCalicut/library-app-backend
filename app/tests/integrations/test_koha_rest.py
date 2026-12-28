@@ -61,22 +61,16 @@ class RecordingKoha:
 
 
 def test_patron_lookup_and_read_methods(koha):
-    fake = RecordingKoha(
-        body={
-            "patron_id": 56,
-            "firstname": "Adarsh",
-            "surname": "P A",
-            "email": "adarsh@nitc.ac.in",
-        }
-    )
+    patron = {
+        "patron_id": 56,
+        "firstname": "Adarsh",
+        "surname": "P A",
+        "email": "adarsh@nitc.ac.in",
+    }
+    fake = RecordingKoha(body=[patron])
     client = fake.client()
     try:
-        assert _run(client.get_patron_by_userid("B240119CS")) == {
-            "patron_id": 56,
-            "firstname": "Adarsh",
-            "surname": "P A",
-            "email": "adarsh@nitc.ac.in",
-        }
+        assert _run(client.get_patron_by_userid("B240119CS")) == [patron]
         _run(client.get_patron_by_cardnumber("102"))
         _run(client.get_patron(56))
         _run(client.get_patron_checkouts(56))

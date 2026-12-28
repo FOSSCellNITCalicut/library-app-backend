@@ -1,4 +1,8 @@
-"""Structured errors raised by the Koha REST client."""
+"""Structured errors raised by the Koha REST client and their API handler."""
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 
 class KohaError(Exception):
@@ -77,3 +81,36 @@ def koha_api_error(response, action: str) -> KohaApiError:
         error_cls = KohaApiError
 
     return error_cls(message, status_code=status_code, error_code=error_code)
+
+
+async def _koha_error_handler(request: Request, exc: KohaApiError) -> JSONResponse:
+    """Translate REST failures without reflecting arbitrary Koha response text."""
+    status_code = exc.status_code if 400 <= exc.status_code < 500 else 502
+    detail_by_status = {
+        401: "Koha authentication failed",
+        403: "The library system denied this operation",
+        404: "The requested library record was not found",
+        409: "The library system rejected this conflicting operation",
+    }
+    detail = detail_by_status.get(
+        status_code, "Koha service is temporarily unavailable"
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": exc.error_code or "koha_error", "detail": detail},
+    )
+
+
+async def _koha_transport_error_handler(
+    request: Request, exc: httpx.HTTPError
+) -> JSONResponse:
+    """Normalize network and timeout failures from Koha requests to 502."""
+    return JSONResponse(
+        status_code=502,
+        content={"error": "koha_unavailable", "detail": "Koha service is temporarily unavailable"},
+    )
+
+
+def register_koha_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(KohaApiError, _koha_error_handler)
+    app.add_exception_handler(httpx.HTTPError, _koha_transport_error_handler)

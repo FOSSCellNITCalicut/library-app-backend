@@ -1,24 +1,14 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     # Koha API Specific
     KOHA_BASE_URL: str = "https://opac.nitc.ac.in/api/v1/public"
-    KOHA_API_BASE_URL: str = ""
-    KOHA_OPAC_URL: str = "https://opac.nitc.ac.in"  # base URL for opac-user.pl (CGI auth)
-    KOHA_USERNAME: str | None = None
-    KOHA_PASSWORD: str | None = None
 
-    # OAuth2 client credentials for the Koha REST API (client_id/secret pair
-    # generated in the staff client: patron -> More -> Manage API keys).
-    # Required once Koha disables anonymous access to the public routes
-    # (RESTPublicAnonymousRequests = Disable).
-
-    # Final release must switch them to be mandatory instead of optional.
-    # Production needs to fail fast instead of failing when making an API request.
-    # Also making this change can remove some code from `client.py`
-    KOHA_OAUTH_CLIENT_ID: str | None = None
-    KOHA_OAUTH_CLIENT_SECRET: str | None = None
+    # Required OAuth2 client credentials for all authenticated Koha REST calls.
+    KOHA_OAUTH_CLIENT_ID: str = Field(min_length=1)
+    KOHA_OAUTH_CLIENT_SECRET: str = Field(min_length=1)
     
     # Defaults to <origin of KOHA_BASE_URL>/api/v1/oauth/token when empty.
     # With the updated implementation, setting this isn't needed unless Koha can be configured to use a custom endpoint.
@@ -39,10 +29,6 @@ class Settings(BaseSettings):
 
     # Comma-separated browser origins permitted for local Flutter web testing.
     CORS_ORIGINS: str = "http://localhost:5000,http://127.0.0.1:5000"
-
-    # AES-GCM key for encrypting stored credentials (remember me)
-    # Must be a 32-byte hex string (64 hex chars). Generate with: openssl rand -hex 32
-    CREDS_ENCRYPTION_KEY: str | None = None  # optional; required only if remember-me is enabled
 
     # Koha login retries -- transient network/5xx failures only, never on wrong credentials
     MAX_KOHA_LOGIN_RETRIES: int = 3

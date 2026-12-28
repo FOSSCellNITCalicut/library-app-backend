@@ -4,21 +4,13 @@ import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import redis as _cache
-from app.domains.auth.account_parser import (
+from app.domains.patrons import service as patron_service
+from app.domains.patrons.models import (
+    CheckedOutBook as PatronCheckedOutBook,
+    FineHistoryItem as PatronFineHistoryItem,
+    HoldItem as PatronHoldItem,
     PatronAccount,
-    CheckedOutBook as _ParsedBook,
-    FineHistoryItem as _ParsedFineItem,
-    HoldItem as _ParsedHoldItem,
 )
-from app.domains.auth.koha_opac import (
-    get_patron_account,
-    get_patron_charges,
-    get_hold_form,
-    cancel_hold as koha_cancel_hold,
-    place_hold as koha_place_hold,
-    renew_book as koha_renew_book
-)
-from app.domains.auth.service import call_with_koha_retry
 from app.domains.users.schemas import (
     AccountActivityResponse,
     BookStatusResponse,
@@ -55,22 +47,31 @@ def _dict_to_account(data: dict) -> PatronAccount:
         koha_patron_id=data.get("koha_patron_id"),
         loan_count=data.get("loan_count", 0),
         loan_limit=data.get("loan_limit", 0),
+        checked_out_books=[
+            PatronCheckedOutBook(**book)
+            for book in data.get("checked_out_books", [])
+        ],
         outstanding_fine=data.get("outstanding_fine", 0.0),
-        renewal_csrf_token=data.get("renewal_csrf_token"),
-        checked_out_books=[_ParsedBook(**b) for b in data.get("checked_out_books", [])],
-        fine_history=[_ParsedFineItem(**f) for f in data.get("fine_history", [])],
-        holds=[_ParsedHoldItem(**h) for h in data.get("holds", [])],
+        fine_history=[
+            PatronFineHistoryItem(**item)
+            for item in data.get("fine_history", [])
+        ],
+        holds=[PatronHoldItem(**hold) for hold in data.get("holds", [])],
     )
 
 
 async def _store_account_cache(roll_no: str, account: PatronAccount) -> None:
-    await _cache.set_json(_cache.account_key(roll_no), _account_to_dict(account), _cache.ACCOUNT_TTL)
-    biblio_ids = [str(b.biblio_id) for b in account.checked_out_books]
+    await _cache.set_json(
+        _cache.account_key(roll_no), _account_to_dict(account), _cache.ACCOUNT_TTL
+    )
+    biblio_ids = [str(book.biblio_id) for book in account.checked_out_books]
     if biblio_ids:
-        await _cache.sadd_with_ttl(_cache.borrowed_set_key(roll_no), biblio_ids, _cache.ACCOUNT_TTL)
+        await _cache.sadd_with_ttl(
+            _cache.borrowed_set_key(roll_no), biblio_ids, _cache.ACCOUNT_TTL
+        )
     else:
-        # No books checked out -- delete any stale set so sismember returns None
-        # and falls through to the account cache rather than returning a false negative.
+        # No books checked out -- remove stale entries so the negative fast
+        # path agrees with the account cache.
         await _cache.delete(_cache.borrowed_set_key(roll_no))
 
 
@@ -80,13 +81,15 @@ async def _get_account_cache(roll_no: str) -> PatronAccount | None:
         return None
     try:
         return _dict_to_account(data)
-    except Exception as e:
-        logger.warning("Corrupt account cache for roll_no=%s, discarding: %s", roll_no, e)
+    except Exception as exc:
+        logger.warning("Corrupt account cache; discarding (error_type=%s)", type(exc).__name__)
         return None
 
 
 async def _store_charges_cache(roll_no: str, account: PatronAccount) -> None:
-    await _cache.set_json(_cache.charges_key(roll_no), _account_to_dict(account), _cache.CHARGES_TTL)
+    await _cache.set_json(
+        _cache.charges_key(roll_no), _account_to_dict(account), _cache.CHARGES_TTL
+    )
 
 
 async def _get_charges_cache(roll_no: str) -> PatronAccount | None:
@@ -95,8 +98,8 @@ async def _get_charges_cache(roll_no: str) -> PatronAccount | None:
         return None
     try:
         return _dict_to_account(data)
-    except Exception as e:
-        logger.warning("Corrupt charges cache for roll_no=%s, discarding: %s", roll_no, e)
+    except Exception as exc:
+        logger.warning("Corrupt charges cache; discarding (error_type=%s)", type(exc).__name__)
         return None
 
 
@@ -108,8 +111,26 @@ async def _invalidate_user_cache(roll_no: str) -> None:
     )
 
 
+async def _get_account(roll_no: str, db: AsyncSession) -> PatronAccount:
+    cached = await _get_account_cache(roll_no)
+    if cached is not None:
+        return cached
+    account = await patron_service.get_patron_account(roll_no, db)
+    await _store_account_cache(roll_no, account)
+    return account
+
+
+async def _get_charges(roll_no: str, db: AsyncSession) -> PatronAccount:
+    cached = await _get_charges_cache(roll_no)
+    if cached is not None:
+        return cached
+    account = await patron_service.get_charges(roll_no, db)
+    await _store_charges_cache(roll_no, account)
+    return account
+
+
 # ---------------------------------------------------------------------------
-# Response builders (shared between cache-hit and Koha-scrape paths)
+# Response builders
 # ---------------------------------------------------------------------------
 
 def _build_user_me_response(roll_no: str, account: PatronAccount) -> UserMeResponse:
@@ -117,24 +138,30 @@ def _build_user_me_response(roll_no: str, account: PatronAccount) -> UserMeRespo
         roll_no=roll_no,
         name=account.name,
         email=account.email,
-        loan_summary=LoanSummary(loan_count=account.loan_count, loan_limit=account.loan_limit),
+        loan_summary=LoanSummary(
+            loan_count=account.loan_count,
+            loan_limit=account.loan_limit,
+        ),
         checked_out_books=[
             CheckedOutBook(
-                biblio_id=b.biblio_id,
-                issue_id=b.issue_id,
-                title=b.title,
-                author=b.author,
-                due_date=b.due_date,
-                renewals_allowed=b.renewals_allowed,
-                renewals_remaining=b.renewals_remaining,
+                biblio_id=book.biblio_id,
+                issue_id=book.issue_id,
+                title=book.title,
+                author=book.author,
+                due_date=book.due_date,
+                renewals_allowed=book.renewals_allowed,
+                renewals_remaining=book.renewals_remaining,
             )
-            for b in account.checked_out_books
+            for book in account.checked_out_books
         ],
     )
 
 
 def _build_book_status(account: PatronAccount, biblio_id: int) -> BookStatusResponse:
-    match = next((b for b in account.checked_out_books if b.biblio_id == biblio_id), None)
+    match = next(
+        (book for book in account.checked_out_books if book.biblio_id == biblio_id),
+        None,
+    )
     if match is None:
         return BookStatusResponse(borrowed_by_current_user=False)
     return BookStatusResponse(
@@ -145,187 +172,106 @@ def _build_book_status(account: PatronAccount, biblio_id: int) -> BookStatusResp
     )
 
 
-def _build_holds_response(account: PatronAccount) -> HoldsResponse:
-    return HoldsResponse(
-        items=[
-            HoldItem(
-                reserve_id=h.reserve_id,
-                biblio_id=h.biblio_id,
-                title=h.title,
-                branch=h.branch,
-                status=h.status,
-            )
-            for h in account.holds
-        ]
-    )
-
-
 # ---------------------------------------------------------------------------
 # Service functions
 # ---------------------------------------------------------------------------
 
 async def get_user_profile(roll_no: str, db: AsyncSession) -> UserMeResponse:
-    cached = await _get_account_cache(roll_no)
-    if cached is not None:
-        return _build_user_me_response(roll_no, cached)
-
-    async def _fetch(cgisessid: str) -> UserMeResponse:
-        account = await get_patron_account(cgisessid, roll_no)
-        await _store_account_cache(roll_no, account)
-        return _build_user_me_response(roll_no, account)
-
-    return await call_with_koha_retry(roll_no, db, _fetch)
+    return _build_user_me_response(roll_no, await _get_account(roll_no, db))
 
 
 async def get_fines(roll_no: str, db: AsyncSession) -> FinesResponse:
-    cached = await _get_charges_cache(roll_no)
-    if cached is not None:
-        return FinesResponse(outstanding_fine=cached.outstanding_fine)
-
-    async def _fetch(cgisessid: str) -> FinesResponse:
-        account = await get_patron_charges(cgisessid, roll_no)
-        await _store_charges_cache(roll_no, account)
-        return FinesResponse(outstanding_fine=account.outstanding_fine)
-
-    return await call_with_koha_retry(roll_no, db, _fetch)
+    account = await _get_charges(roll_no, db)
+    return FinesResponse(outstanding_fine=account.outstanding_fine)
 
 
 async def get_fines_history(roll_no: str, db: AsyncSession) -> FineHistoryResponse:
-    cached = await _get_charges_cache(roll_no)
-    if cached is not None:
-        return FineHistoryResponse(
-            items=[
-                FineHistoryItem(amount=i.amount, date=i.date, status=i.status)
-                for i in cached.fine_history
-                if i.amount > 0
-            ]
-        )
-
-    async def _fetch(cgisessid: str) -> FineHistoryResponse:
-        account = await get_patron_charges(cgisessid, roll_no)
-        await _store_charges_cache(roll_no, account)
-        return FineHistoryResponse(
-            items=[
-                FineHistoryItem(amount=i.amount, date=i.date, status=i.status)
-                for i in account.fine_history
-                if i.amount > 0
-            ]
-        )
-
-    return await call_with_koha_retry(roll_no, db, _fetch)
+    account = await _get_charges(roll_no, db)
+    return FineHistoryResponse(
+        items=[
+            FineHistoryItem(amount=item.amount, date=item.date, status=item.status)
+            for item in account.fine_history
+            if item.amount > 0
+        ]
+    )
 
 
 async def get_account_activity(roll_no: str, db: AsyncSession) -> AccountActivityResponse:
-    cached = await _get_charges_cache(roll_no)
-    if cached is not None:
-        return AccountActivityResponse(
-            items=[
-                FineHistoryItem(amount=i.amount, date=i.date, status=i.status)
-                for i in cached.fine_history
-            ]
-        )
-
-    async def _fetch(cgisessid: str) -> AccountActivityResponse:
-        account = await get_patron_charges(cgisessid, roll_no)
-        await _store_charges_cache(roll_no, account)
-        return AccountActivityResponse(
-            items=[
-                FineHistoryItem(amount=i.amount, date=i.date, status=i.status)
-                for i in account.fine_history
-            ]
-        )
-
-    return await call_with_koha_retry(roll_no, db, _fetch)
+    account = await _get_charges(roll_no, db)
+    return AccountActivityResponse(
+        items=[
+            FineHistoryItem(amount=item.amount, date=item.date, status=item.status)
+            for item in account.fine_history
+        ]
+    )
 
 
-async def get_book_status(roll_no: str, biblio_id: int, db: AsyncSession) -> BookStatusResponse:
-    # Fast negative path: O(1) Redis set check avoids deserializing the full
-    # account JSON when the user simply hasn't borrowed this book.
+async def get_book_status(
+    roll_no: str, biblio_id: int, db: AsyncSession
+) -> BookStatusResponse:
+    # A negative Redis-set hit avoids deserializing the account cache for the
+    # common case where the patron has not borrowed this title.
     in_set = await _cache.sismember(_cache.borrowed_set_key(roll_no), str(biblio_id))
     if in_set is False:
         return BookStatusResponse(borrowed_by_current_user=False)
-
-    # Account cache path (in_set is True or set is absent).
-    cached = await _get_account_cache(roll_no)
-    if cached is not None:
-        return _build_book_status(cached, biblio_id)
-
-    # Slow path: scrape Koha and populate both caches.
-    async def _fetch(cgisessid: str) -> BookStatusResponse:
-        account = await get_patron_account(cgisessid, roll_no)
-        await _store_account_cache(roll_no, account)
-        return _build_book_status(account, biblio_id)
-
-    return await call_with_koha_retry(roll_no, db, _fetch)
+    return _build_book_status(await _get_account(roll_no, db), biblio_id)
 
 
-async def get_hold_form(roll_no: str, biblio_id: int, db: AsyncSession) -> HoldFormResponse:
-    async def _fetch(cgisessid: str) -> HoldFormResponse:
-        form = await get_hold_form(cgisessid, roll_no, biblio_id)
-        return HoldFormResponse(
-            biblio_id=biblio_id,
-            holdable=form.holdable,
-            branches=[
-                PickupBranch(code=b.code, name=b.name, is_default=b.is_default)
-                for b in form.branches
-            ],
-        )
-
-    return await call_with_koha_retry(roll_no, db, _fetch)
+async def get_hold_form(
+    roll_no: str, biblio_id: int, db: AsyncSession
+) -> HoldFormResponse:
+    # The route remains authenticated; pickup availability itself is a
+    # bibliographic query and has no patron identifier in the Koha endpoint.
+    del roll_no, db
+    form = await patron_service.get_hold_form(biblio_id)
+    return HoldFormResponse(
+        biblio_id=biblio_id,
+        holdable=form.holdable,
+        branches=[
+            PickupBranch(code=branch.code, name=branch.name, is_default=branch.is_default)
+            for branch in form.branches
+        ],
+    )
 
 
 async def place_hold(
     roll_no: str, biblio_id: int, branch_code: str, db: AsyncSession
 ) -> PlaceHoldResponse:
-    async def _place(cgisessid: str) -> PlaceHoldResponse:
-        # Use cached account for the duplicate-hold check; scrape if cache is cold.
-        account = await _get_account_cache(roll_no)
-        if account is None:
-            account = await get_patron_account(cgisessid, roll_no)
-            await _store_account_cache(roll_no, account)
-
-        if any(h.biblio_id == biblio_id for h in account.holds):
-            return PlaceHoldResponse(
-                success=False,
-                message="You already have an active hold on this item.",
-            )
-
-        success, message = await koha_place_hold(cgisessid, roll_no, biblio_id, branch_code)
-        if success:
-            await _invalidate_user_cache(roll_no)
-        return PlaceHoldResponse(success=success, message=message)
-
-    return await call_with_koha_retry(roll_no, db, _place)
+    success, message = await patron_service.place_hold(
+        roll_no, biblio_id, branch_code, db
+    )
+    if success:
+        await _invalidate_user_cache(roll_no)
+    return PlaceHoldResponse(success=success, message=message)
 
 
 async def get_holds(roll_no: str, db: AsyncSession) -> HoldsResponse:
-    cached = await _get_account_cache(roll_no)
-    if cached is not None:
-        return _build_holds_response(cached)
-
-    async def _fetch(cgisessid: str) -> HoldsResponse:
-        account = await get_patron_account(cgisessid, roll_no)
-        await _store_account_cache(roll_no, account)
-        return _build_holds_response(account)
-
-    return await call_with_koha_retry(roll_no, db, _fetch)
+    holds = await patron_service.get_holds(roll_no, db)
+    return HoldsResponse(
+        items=[
+            HoldItem(
+                reserve_id=hold.reserve_id,
+                biblio_id=hold.biblio_id,
+                title=hold.title,
+                branch=hold.branch,
+                status=hold.status,
+            )
+            for hold in holds
+        ]
+    )
 
 
 async def renew_book(roll_no: str, issue_id: int, db: AsyncSession) -> RenewBookResponse:
-    async def _renew(cgisessid: str) -> RenewBookResponse:
-        success, message = await koha_renew_book(cgisessid, roll_no, issue_id)
-        if success:
-            await _invalidate_user_cache(roll_no)
-        return RenewBookResponse(success=success, message=message)
-
-    return await call_with_koha_retry(roll_no, db, _renew)
+    success, message = await patron_service.renew_checkout(roll_no, issue_id, db)
+    if success:
+        await _invalidate_user_cache(roll_no)
+    return RenewBookResponse(success=success, message=message)
 
 
-async def cancel_hold(roll_no: str, reserve_id: str, db: AsyncSession) -> CancelHoldResponse:
-    async def _cancel(cgisessid: str) -> CancelHoldResponse:
-        success, message = await koha_cancel_hold(cgisessid, roll_no, reserve_id)
-        if success:
-            await _invalidate_user_cache(roll_no)
-        return CancelHoldResponse(success=success, message=message)
-
-    return await call_with_koha_retry(roll_no, db, _cancel)
+async def cancel_hold(
+    roll_no: str, reserve_id: str, db: AsyncSession
+) -> CancelHoldResponse:
+    success, message = await patron_service.cancel_hold(roll_no, reserve_id, db)
+    if success:
+        await _invalidate_user_cache(roll_no)
+    return CancelHoldResponse(success=success, message=message)

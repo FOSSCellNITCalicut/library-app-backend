@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from app.core.config import settings
-from app.integrations.koha.client import KohaClient
+from app.integrations.koha.client import KohaClient, KohaServerError
 from app.integrations.koha.urls import absolute_api_url
 
 
@@ -141,7 +141,7 @@ def test_broken_token_endpoint_raises_instead_of_anonymous_fallback(monkeypatch)
         transport=httpx.MockTransport(handler)
     )
     try:
-        with pytest.raises(RuntimeError, match="Failed to obtain Koha access token"):
+        with pytest.raises(KohaServerError, match="Failed to obtain Koha access token"):
             _run(client.get_items(page=1))
     finally:
         _run(client.aclose())

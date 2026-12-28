@@ -41,20 +41,10 @@ class KohaClient:
             settings.KOHA_OAUTH_CLIENT_ID and settings.KOHA_OAUTH_CLIENT_SECRET
         )
 
-    async def _get_access_token(self) -> str | None:
-        """Return a valid access token, fetching a new one if needed.
-
-        Returns None when no client id/secret is configured (anonymous access
-        still works as long as Koha's RESTPublicAnonymousRequests is enabled).
-        
-        Raises RuntimeError if a configured OAuth token cannot be obtained.
-        """
-        # When fail-fast is considered from config.py for CLIENT_ID and SECRET,
-        # what's the need to check here again? Anyway don't you think it should raise
-        # error instead of just returning `None`? Returning `None` would unnecessarily
-        # fail without us able to identify the root cause.
+    async def _get_access_token(self) -> str:
+        """Return a valid OAuth access token, fetching one when needed."""
         if not self.oauth_configured:
-            return None
+            raise RuntimeError("Koha OAuth credentials are not configured")
 
         skew = settings.KOHA_OAUTH_CLOCK_SKEW_SECONDS
         if self._access_token and time.monotonic() < self._expires_at - skew:
@@ -67,7 +57,7 @@ class KohaClient:
             if self._access_token and time.monotonic() < self._expires_at - skew:
                 return self._access_token
 
-            token_url = self.urls.api(KohaEndpoints.OAUTH_TOKEN)
+            token_url = settings.KOHA_OAUTH_TOKEN_URL or self.urls.api(KohaEndpoints.OAUTH_TOKEN)
             try:
                 response = await self.client.post(
                     token_url,
@@ -88,7 +78,9 @@ class KohaClient:
                 )
 
                 # If Koha Service is unavailable, we cannot return potentially expired access token again to the caller
-                raise RuntimeError("Failed to obtain Koha access token") from exc
+                raise KohaServerError(
+                    "Failed to obtain Koha access token", status_code=502
+                ) from exc
 
             # Is this defensive approach needed?
             # I mean Koha's API will be fixed for this version we're building right?
@@ -98,7 +90,9 @@ class KohaClient:
                     "Koha OAuth2 token response contained no access_token: %s",
                     sorted(payload),
                 )
-                raise RuntimeError("Koha OAuth response contained no access_token")
+                raise KohaServerError(
+                    "Koha OAuth response contained no access_token", status_code=502
+                )
 
             self._access_token = token
             self._expires_at = time.monotonic() + float(payload.get("expires_in", 3600))
