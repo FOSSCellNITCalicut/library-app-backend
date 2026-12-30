@@ -21,7 +21,7 @@ os.environ.setdefault("GOOGLE_BOOKS_API_KEYS", "test-google-books-key")
 from app.core import redis as _cache
 from app.core.config import settings
 from app.core.database import get_db
-from app.domains.auth.account_parser import PatronAccount
+from app.domains.patrons.models import PatronAccount
 from app.domains.auth.tokens import create_access_token
 from app.domains.self_checkout import service
 from app.domains.self_checkout.errors import SelfCheckoutError
@@ -35,6 +35,8 @@ from app.main import app
 
 @pytest.fixture(autouse=True)
 def _stub_koha_book_resolution(monkeypatch):
+    monkeypatch.setattr(settings, "CACHE_ENABLED", False)
+
     async def _fake_resolve(external_ids, db, **kwargs):
         return [
             SessionBookItem(
@@ -152,37 +154,34 @@ class FakeRedisClient:
 def _make_user(
     *,
     roll_no: str = "B23CS001",
-    cgisessid: str = "valid-cgi-session",
-    last_verified_at: datetime | None = None,
+    last_login_at: datetime | None = None,
 ) -> User:
     return SimpleNamespace(
         roll_no=roll_no,
         emp_id=None,
-        cgisessid=cgisessid,
+        koha_patron_id=101,
         name="Test Student",
         email="test_b23cs001@nitc.ac.in",
         google_sub="google-sub-1",
-        is_google_verified=True,
         user_type="student",
-        last_verified_at=last_verified_at,
-        creds_enc=None,
+        last_login_at=last_login_at,
         refresh_token_hash="hash",
         prev_refresh_token_hash=None,
     )
 
 
 def _mock_patron_account(monkeypatch, *, loan_count: int = 2, loan_limit: int = 6):
-    async def _fake_get_patron(cgisessid: str, roll_no: str) -> PatronAccount:
+    async def _fake_get_patron(roll_no: str, db) -> PatronAccount:
         return PatronAccount(
             name="Test Student",
             email="test_b23cs001@nitc.ac.in",
-            koha_patron_id="101",
+            koha_patron_id=101,
             loan_count=loan_count,
             loan_limit=loan_limit,
             outstanding_fine=0.0,
         )
 
-    monkeypatch.setattr(service, "get_patron_account", _fake_get_patron)
+    monkeypatch.setattr(service.patron_service, "get_patron_account", _fake_get_patron)
 
 
 @pytest.mark.anyio
@@ -191,7 +190,7 @@ async def test_successful_session_creation_and_2_min_expiry(monkeypatch, urlsafe
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main Kiosk", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now - timedelta(days=1))
+    user = _make_user(last_login_at=now - timedelta(days=1))
     db = FakeSelfCheckoutDb(
         {"kiosk-01": kiosk},
         {"B23CS001": user},
@@ -232,7 +231,7 @@ async def test_invalid_signature_rejected(monkeypatch):
     other_priv, _ = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
+    user = _make_user(last_login_at=now)
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     nonces = NonceStore()
     _mock_patron_account(monkeypatch)
@@ -249,7 +248,7 @@ async def test_expired_qr_and_redis_replay_rejected(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
+    user = _make_user(last_login_at=now)
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch)
 
@@ -278,7 +277,7 @@ async def test_concurrent_nonce_consumption_allows_only_one(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
+    user = _make_user(last_login_at=now)
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch)
 
@@ -303,7 +302,7 @@ async def test_concurrent_nonce_consumption_allows_only_one(monkeypatch):
 async def test_unregistered_and_inactive_kiosk_rejected(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
-    user = _make_user(last_verified_at=now)
+    user = _make_user(last_login_at=now)
     _mock_patron_account(monkeypatch)
 
     qr = _build_signed_qr(priv, reader_id="kiosk-99", issued_at=int(now.timestamp()))
@@ -327,7 +326,7 @@ async def test_invalid_payloads_and_book_identifiers(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
+    user = _make_user(last_login_at=now)
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch)
 
@@ -361,14 +360,15 @@ async def test_user_verification_and_koha_linkage(monkeypatch):
     _mock_patron_account(monkeypatch)
     qr = _build_signed_qr(priv, issued_at=int(now.timestamp()))
 
-    unlinked = _make_user(cgisessid="", last_verified_at=now)
+    unlinked = _make_user(last_login_at=now)
+    unlinked.google_sub = None
     with pytest.raises(SelfCheckoutError) as exc_unlinked:
         await service.create_self_checkout_session(
             qr, "B23CS001", FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": unlinked}), now=now, item_store=SessionItemStore(), nonces=NonceStore()
         )
-    assert exc_unlinked.value.code == "unlinked_koha_account"
+    assert exc_unlinked.value.code == "unverified_identity"
 
-    expired_user = _make_user(last_verified_at=now - timedelta(days=settings.USER_VERIFICATION_TTL_DAYS + 1))
+    expired_user = _make_user(last_login_at=now - timedelta(days=settings.USER_VERIFICATION_TTL_DAYS + 1))
     with pytest.raises(SelfCheckoutError) as exc_exp:
         await service.create_self_checkout_session(
             qr, "B23CS001", FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": expired_user}), now=now, item_store=SessionItemStore(), nonces=NonceStore()
@@ -383,7 +383,7 @@ async def test_zero_and_negative_capacity_rejected(monkeypatch, loan_count, loan
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
+    user = _make_user(last_login_at=now)
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
     _mock_patron_account(monkeypatch, loan_count=loan_count, loan_limit=loan_limit)
 
@@ -402,13 +402,13 @@ async def test_koha_communication_failure(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
+    user = _make_user(last_login_at=now)
     db = FakeSelfCheckoutDb({"kiosk-01": kiosk}, {"B23CS001": user})
 
-    async def _failing_fetch(cgisessid: str, roll_no: str):
+    async def _failing_fetch(roll_no: str, db):
         raise httpx.ConnectError("Koha unreachable")
 
-    monkeypatch.setattr(service, "get_patron_account", _failing_fetch)
+    monkeypatch.setattr(service.patron_service, "get_patron_account", _failing_fetch)
     qr = _build_signed_qr(priv, issued_at=int(now.timestamp()))
     with pytest.raises(SelfCheckoutError) as exc:
         await service.create_self_checkout_session(qr, "B23CS001", db, now=now, item_store=SessionItemStore(), nonces=NonceStore())
@@ -420,7 +420,7 @@ def test_http_endpoint_creates_session(monkeypatch):
     priv, pub_b64 = _generate_kiosk_keys()
     now = datetime.now(timezone.utc)
     kiosk = SimpleNamespace(id="kiosk-01", name="Main", public_key=pub_b64, is_active=True)
-    user = _make_user(last_verified_at=now)
+    user = _make_user(last_login_at=now)
     db = FakeSelfCheckoutDb(
         {"kiosk-01": kiosk},
         {"B23CS001": user},

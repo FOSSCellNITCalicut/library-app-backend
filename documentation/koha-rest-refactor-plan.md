@@ -1,5 +1,18 @@
 # Koha REST Refactor Plan (Koha 26.11)
 
+## Implementation status
+
+The code wiring described below is implemented on the `refactor/koha-rest-wiring` branch:
+
+- Google-only login; no Koha password, remember-me, OPAC cookie, or stale-session retry code.
+- The Koha REST client is wired through the patron domain into user profile, account activity, fines, holds, renewals, and self-checkout loan-capacity flows.
+- `koha_patron_id` is resolved from the authenticated user's institutional `userid` and cached in the user row; patron-owned mutations verify ownership server-side.
+- OAuth client credentials are required by configuration; REST errors are mapped to stable API errors, including one OAuth refresh retry on 401.
+- Database migration `f3a1c2b4d5e6` removes `cgisessid` and `creds_enc`, renames the Google verification timestamp, and adds `koha_patron_id`.
+- Legacy OPAC parser/login tests were replaced by patron REST, Google auth, and self-checkout tests. Backend app tests pass.
+
+The live-instance checks listed at the end still require validation against the NITC Koha deployment and the production OAuth client's permissions.
+
 ## Goal
 Remove patron-to-Koha OPAC login/HTML scraping. Users authenticate to this app via Google only; the backend uses a single staff OAuth2 client-credentials token (`KOHA_OAUTH_CLIENT_ID`/`KOHA_OAUTH_CLIENT_SECRET`) for Koha REST calls.
 
@@ -37,7 +50,7 @@ Already REST (keep/extend): `app/integrations/koha/client.py` (`/items`, `/bibli
 3. **`app/api/v1/auth.py` + auth schemas**: remove Koha password/remember-me fields and legacy Koha-login path as product decides; keep `/auth/google/login`, `/auth/refresh`, `/auth/logout`.
 4. **`app/domains/users/service.py`**: replace OPAC calls with `KohaClient` REST calls; keep response schemas stable; keep Redis account/charges cache but source from REST.
 5. **`app/domains/self_checkout/service.py`**: fetch loan count/limit via REST; remove `cgisessid`/OPAC dependency.
-6. **`app/domains/users/models.py` + migration**: drop `cgisessid` and `creds_enc` (and OPAC-session assumptions); keep/populate `koha_patron_id`, `google_sub`, `is_google_verified`, `user_type`, `emp_id`.
+6. **`app/domains/users/models.py` + migration**: drop `cgisessid`, `creds_enc`, and `is_google_verified`; retain `google_sub`, `user_type`, `emp_id`, and `last_login_at`, and add/populate `koha_patron_id` lazily from Koha.
 7. **Tests**: replace OPAC HTML/parser tests (`app/tests/domains/auth/test_koha_login.py`, `app/tests/integrations/test_koha_client.py` adjustments as needed) with REST-client mocked tests.
 
 ## Security/correctness requirements
@@ -49,7 +62,7 @@ Already REST (keep/extend): `app/integrations/koha/client.py` (`/items`, `/bibli
 - Confirm Koha audit trail behavior (actions attributed to API client) is acceptable.
 - Keep rate limiting on auth endpoints.
 
-## Not replaced / confirm before implementation
+## Not replaced / production validation still required
 - `app/domains/opac_home/service.py` scrapes `library.nitc.ac.in` (external site), not Koha patron auth; keep unless product accepts a different Koha-sourced "new arrivals" feed.
 - Confirm on the NITC Koha 26.11 instance: patron lookup field (`userid` vs `cardnumber`), pickup-locations endpoint path/shape, cancel-hold route, hold permission name, `updatecharges` availability, loan-limit source, and renewal error-code payloads.
 - Migration: existing users re-link/login via Google; stored Koha credentials/sessions are retired.

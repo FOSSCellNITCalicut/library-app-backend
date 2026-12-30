@@ -17,7 +17,8 @@ os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-for-self-checkout-tests
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://postgres:nitc@localhost:5432/library_app")
 os.environ.setdefault("GOOGLE_BOOKS_API_KEYS", "test-google-books-key")
 
-from app.domains.auth.account_parser import PatronAccount
+from app.core.config import settings
+from app.domains.patrons.models import PatronAccount
 from app.domains.books.models import Book, BookCopy
 from app.domains.self_checkout import koha_books, service
 from app.domains.self_checkout.errors import SelfCheckoutError
@@ -338,6 +339,7 @@ async def test_koha_http_reads_are_parallel_and_deduplicated():
 
 @pytest.mark.anyio
 async def test_session_creation_refreshes_koha_metadata_in_db(monkeypatch):
+    monkeypatch.setattr(settings, "CACHE_ENABLED", False)
     private_key = Ed25519PrivateKey.generate()
     raw_pub = private_key.public_key().public_bytes(
         encoding=Encoding.Raw, format=PublicFormat.Raw
@@ -350,8 +352,9 @@ async def test_session_creation_refreshes_koha_metadata_in_db(monkeypatch):
     )
     user = SimpleNamespace(
         roll_no="B23CS001",
-        cgisessid="valid-cgi-session",
-        last_verified_at=now - timedelta(days=1),
+        google_sub="google-sub-1",
+        last_login_at=now - timedelta(days=1),
+        koha_patron_id=101,
     )
     client = FakeKohaClient(
         items_by_biblio={897: [_koha_item()]},
@@ -372,17 +375,17 @@ async def test_session_creation_refreshes_koha_metadata_in_db(monkeypatch):
         },
     )
 
-    async def _fake_get_patron(cgisessid: str, roll_no: str) -> PatronAccount:
+    async def _fake_get_patron(roll_no: str, db) -> PatronAccount:
         return PatronAccount(
             name="Test Student",
             email="test_b23cs001@nitc.ac.in",
-            koha_patron_id="101",
+            koha_patron_id=101,
             loan_count=2,
             loan_limit=6,
             outstanding_fine=0.0,
         )
 
-    monkeypatch.setattr(service, "get_patron_account", _fake_get_patron)
+    monkeypatch.setattr(service.patron_service, "get_patron_account", _fake_get_patron)
     monkeypatch.setattr(koha_books, "koha_client", client)
 
     fields = {

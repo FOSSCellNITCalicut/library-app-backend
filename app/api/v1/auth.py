@@ -8,7 +8,6 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.domains.auth import service
 from app.domains.auth.schemas import (
-    LoginRequest,
     LoginResponse,
     GoogleLoginRequest,
     LogoutResponse,
@@ -18,7 +17,7 @@ from app.domains.auth.schemas import (
 )
 from app.domains.auth.dependencies import get_current_user
 
-router = APIRouter(tags=["auth"])
+router = APIRouter(tags=["auth"], prefix='/auth')
 
 DB = Annotated[AsyncSession, Depends(get_db)]
 
@@ -50,35 +49,9 @@ async def login_rate_limit(request: Request) -> None:
             headers={"Retry-After": str(retry_after)},
         )
 
-# If this is adjusted to `/auth/login` for the frontend,
-# then the 'auth' can be added as prefix at the router variable itself
-@router.post(
-    "/login",
-    response_model=LoginResponse,
-    dependencies=[Depends(login_rate_limit)],
-)
-async def login(body: LoginRequest, db: DB):
-    access_token, refresh_token, user = await service.login(
-        roll_no=body.roll_no,
-        password=body.password,
-        remember_me=body.remember_me,
-        db=db,
-    )
-    return LoginResponse(
-        user=UserInfo(
-            roll_no=user.roll_no,
-            name=user.name,
-            user_type=user.user_type,
-            emp_id=user.emp_id,
-            is_google_verified=user.is_google_verified,
-        ),
-        access_token=access_token,
-        refresh_token=refresh_token,
-    )
-
 
 @router.post(
-    "/auth/google/login",
+    "/google/login",
     response_model=LoginResponse,
     dependencies=[Depends(login_rate_limit)],
 )
@@ -87,24 +60,21 @@ async def google_login(body: GoogleLoginRequest, db: DB):
     access_token, refresh_token, user = await service.google_login(
         id_token=body.id_token,
         emp_id=body.emp_id,
-        password=body.password,
-        remember_me=body.remember_me,
         db=db,
     )
     return LoginResponse(
         user=UserInfo(
             roll_no=user.roll_no,
             name=user.name,
-            user_type=user.user_type,
+            user_type=getattr(user.user_type, "value", user.user_type),
             emp_id=user.emp_id,
-            is_google_verified=user.is_google_verified,
         ),
         access_token=access_token,
         refresh_token=refresh_token,
     )
 
 
-@router.post("/auth/refresh", response_model=RefreshResponse)
+@router.post("/refresh", response_model=RefreshResponse)
 async def refresh(body: RefreshRequest, db: DB):
     access_token, refresh_token = await service.refresh(
         refresh_token_str=body.refresh_token,
@@ -113,7 +83,7 @@ async def refresh(body: RefreshRequest, db: DB):
     return RefreshResponse(access_token=access_token, refresh_token=refresh_token)
 
 
-@router.post("/auth/logout", response_model=LogoutResponse)
+@router.post("/logout", response_model=LogoutResponse)
 async def logout(claims: Annotated[dict, Depends(get_current_user)], db: DB):
     await service.logout(roll_no=claims["sub"], db=db)
     return LogoutResponse()

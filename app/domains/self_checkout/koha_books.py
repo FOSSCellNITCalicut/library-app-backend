@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.domains.books.models import Book, BookCopy
 from app.domains.self_checkout.errors import SelfCheckoutError
 from app.domains.self_checkout.schemas import SessionBookItem
-from app.integrations.koha.client import KohaClient, KohaServerError, koha_client
+from app.integrations.koha.client import KohaClient, KohaError, koha_client
 from app.integrations.koha.marc import marc_parser
 from app.workers.availability_sync.worker import AvailabilityWorker
 from app.workers.metadata_sync.worker import MetadataWorker
@@ -56,7 +56,7 @@ async def resolve_books_from_koha(
         marc_records = await asyncio.gather(
             *(client.get_metadata(biblio_id) for biblio_id in unique_biblio_ids)
         )
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+    except (KohaError, httpx.HTTPError, RuntimeError, ValueError) as exc:
         raise SelfCheckoutError(
             502, "koha_unavailable", "Could not retrieve book metadata from Koha"
         ) from exc
@@ -121,18 +121,20 @@ async def _find_koha_items(
         responses = await asyncio.gather(
             *(client.get_availability(biblio_id) for biblio_id in biblio_ids)
         )
-    except (KohaServerError, httpx.HTTPError, RuntimeError, ValueError) as exc:
+    except (KohaError, httpx.HTTPError, RuntimeError, ValueError) as exc:
         raise SelfCheckoutError(
             502, "koha_unavailable", "Could not retrieve item data from Koha"
         ) from exc
 
     found: dict[str, dict] = {}
     for items in responses:
-        if items is None:
+        if not isinstance(items, list):
             raise SelfCheckoutError(
                 502, "koha_unavailable", "Could not retrieve item data from Koha"
             )
         for item in items:
+            if not isinstance(item, dict):
+                continue
             barcode = item.get("external_id")
             if barcode in wanted:
                 found[barcode] = item

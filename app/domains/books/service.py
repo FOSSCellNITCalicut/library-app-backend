@@ -169,8 +169,7 @@ class BookService:
                 pass  # corrupt cache entry -- fall through to Koha
 
         items = await self._koha_client.get_availability(biblio_id)
-
-        if items is None:
+        if not isinstance(items, list):
             raise BiblioNotFoundError(biblio_id)
 
         total_copies = len(items)

@@ -1,18 +1,19 @@
-# Redis Session & Account Cache Design
+# Redis Account Cache Design
+
+> **Current behavior:** The CGISESSID/Redis session-store proposal in the historical sections below is superseded by the Google-only + Koha REST refactor. App sessions are managed with JWTs and refresh-token hashes in PostgreSQL; Koha calls use the backend OAuth client. Redis does not store Koha OPAC sessions. See [auth.md](auth.md) and [koha-rest-refactor-plan.md](koha-rest-refactor-plan.md).
 
 ## Overview
 
-Koha remains the **single source of truth**.
+Koha remains the **single source of truth** for patron and circulation data.
 
 Redis is used for:
 
-* Session management
 * Fast account page loading
 * Loan information caching
 * Fine information caching
 * Instant book ownership checks for Book Detail pages
 
-No Koha state is persisted in PostgreSQL.
+The application persists only its user-to-Koha patron mapping and app session hashes in PostgreSQL; patron account data remains cached in Redis, not stored in PostgreSQL.
 
 ---
 
