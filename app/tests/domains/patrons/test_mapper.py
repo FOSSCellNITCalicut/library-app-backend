@@ -66,6 +66,31 @@ def test_map_account_lines():
     assert history[0].status == "DEBIT"
 
 
+def test_map_account_lines_koha_balance_payload():
+    outstanding, history = map_account_lines(
+        {
+            "balance": 15.0,
+            "outstanding_debits": {
+                "total": 15.0,
+                "lines": [
+                    {
+                        "debit_type": "LOST",
+                        "amount": 15.0,
+                        "amount_outstanding": 15.0,
+                        "date": "2026-12-22T15:37:38+00:00",
+                        "description": "Lost item",
+                    }
+                ],
+            },
+            "outstanding_credits": {"total": 0, "lines": []},
+        }
+    )
+    assert outstanding == 15.0
+    assert [item.amount for item in history] == [15.0]
+    assert history[0].status == "LOST"
+    assert history[0].date == "2026-12-22T15:37:38+00:00"
+
+
 def test_map_holds():
     holds = map_holds(
         [

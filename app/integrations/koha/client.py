@@ -246,13 +246,13 @@ class KohaClient:
         response = self._checked(
             await self._get(
                 self.urls.api(KohaEndpoints.PATRON_CHECKOUTS, patron_id=patron_id),
-                headers={"x-koha-embed": "item,item.biblio,library,renewals"},
+                headers={"x-koha-embed": "item,item.biblio,library"},
             ),
             "patron checkouts fetch",
         )
         return response.json()
 
-    async def get_patron_account(self, patron_id: int) -> list[dict]:
+    async def get_patron_account(self, patron_id: int) -> dict:
         response = self._checked(
             await self._get(
                 self.urls.api(KohaEndpoints.PATRON_ACCOUNT, patron_id=patron_id)

@@ -53,7 +53,22 @@ class FakeKoha:
         self.checkouts = checkouts if checkouts is not None else [
             {"issue_id": 23, "date_due": "2026-12-31", "item": {"biblio_id": 897, "biblio": {"title": "Clean Code"}}}
         ]
-        self.account = account if account is not None else [{"type": "DEBIT", "amount": 12.5, "date": "2026-01-01"}]
+        self.account = account if account is not None else {
+            "balance": 12.5,
+            "outstanding_debits": {
+                "total": 12.5,
+                "lines": [
+                    {
+                        "debit_type": "OVERDUE",
+                        "amount": 12.5,
+                        "amount_outstanding": 12.5,
+                        "date": "2026-01-01",
+                        "description": "Overdue fine",
+                    }
+                ],
+            },
+            "outstanding_credits": {"total": 0, "lines": []},
+        }
         self.holds = holds if holds is not None else [
             {"hold_id": 12, "biblio_id": 700, "status": "Waiting", "pickup_library": {"name": "Central"}}
         ]

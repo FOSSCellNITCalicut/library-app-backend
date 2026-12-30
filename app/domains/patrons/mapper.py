@@ -112,17 +112,46 @@ def map_checkouts(checkouts: list[dict]) -> list[CheckedOutBook]:
 
 
 # Converts Koha account lines to (outstanding_balance, fine/credit history), treating credits as negative amounts.
-def map_account_lines(lines: list[dict]) -> tuple[float, list[FineHistoryItem]]:
-    outstanding = 0.0
+def _outstanding_lines(payload: Any) -> list[dict]:
+    if isinstance(payload, list):
+        return [line for line in payload if isinstance(line, dict)]
+    if not isinstance(payload, dict):
+        return []
+
+    lines: list[dict] = []
+    for section, kind in (
+        ("outstanding_debits", "DEBIT"),
+        ("outstanding_credits", "CREDIT"),
+    ):
+        group = payload.get(section)
+        raw_lines = group.get("lines", []) if isinstance(group, dict) else []
+        for line in raw_lines:
+            if not isinstance(line, dict):
+                continue
+            normalized = dict(line)
+            line_type = normalized.get("type") or (
+                line.get("debit_type") if kind == "DEBIT" else None
+            )
+            normalized["type"] = "CREDIT" if kind == "CREDIT" else (
+                _as_str(line_type) or kind
+            )
+            if line.get("amount_outstanding") is not None:
+                normalized["amount"] = line["amount_outstanding"]
+            lines.append(normalized)
+    return lines
+
+
+def map_account_lines(lines: Any) -> tuple[float, list[FineHistoryItem]]:
+    has_balance = isinstance(lines, dict) and lines.get("balance") is not None
+    outstanding = _as_float(lines.get("balance")) if has_balance else 0.0
     history: list[FineHistoryItem] = []
 
-    for line in lines:
-        if not isinstance(line, dict):
-            continue
+    for line in _outstanding_lines(lines):
         line_type = _as_str(line.get("type")).upper()
         amount = abs(_as_float(line.get("amount")))
         signed_amount = -amount if line_type == "CREDIT" else amount
-        outstanding += signed_amount
+        if not has_balance:
+            outstanding += signed_amount
         history.append(
             FineHistoryItem(
                 amount=signed_amount,
@@ -207,7 +236,7 @@ def build_patron_account(
 
 # Builds a PatronAccount containing outstanding balance and charge history for the given user.
 def build_charges_account(
-    lines: list[dict],
+    lines: Any,
     roll_no: str,
     *,
     patron_id: int | None = None,

@@ -92,7 +92,7 @@ def test_patron_lookup_and_read_methods(koha):
     ]
     assert dict(calls[0].url.params) == {"userid": "B240119CS", "_match": "exact"}
     assert dict(calls[1].url.params) == {"cardnumber": "102", "_match": "exact"}
-    assert calls[3].headers["x-koha-embed"] == "item,item.biblio,library,renewals"
+    assert calls[3].headers["x-koha-embed"] == "item,item.biblio,library"
     assert dict(calls[5].url.params) == {"old": "false"}
     assert calls[5].headers["x-koha-embed"] == "biblio,pickup_library,item,+strings"
 
