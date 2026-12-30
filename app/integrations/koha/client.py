@@ -143,82 +143,49 @@ class KohaClient:
         return response
 
     async def get_items(self, page: int):
-        """
-        Fetches a page of items from Koha. This is processed by AvailabilityWorker.
-        Returns the parsed JSON list on success.
-        Raises KohaServerError on 5xx.
-        Raises httpx.HTTPStatusError on other non-2xx responses.
-        """
-        try:
-            response = await self._get(
+        """Fetch a page of items from Koha for the availability worker."""
+        response = self._checked(
+            await self._get(
                 self.urls.api(KohaEndpoints.ITEMS),
                 params={
                     "_page": page,
                     "_per_page": settings.ITEMS_PER_PAGE,
                 },
-            )
-            response.raise_for_status()
-
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code >= 500:
-                raise KohaServerError(f"Koha /items returned {e.response.status_code} on page {page}") from e
-
-            raise
-
+            ),
+            "items fetch",
+        )
         return response.json()
 
     async def get_availability(self, biblio_id: int):
-        """
-        Use when clicking "Check Live Availability" on the frontend. Returns the
-        live availability status instead of cached status from database.
-        """
+        """Return live item availability for a biblio."""
         try:
             response = await self._get(
                 self.urls.api(KohaEndpoints.BIBLIO_ITEMS, biblio_id=biblio_id),
                 timeout=settings.KOHA_AVAILABILITY_TIMEOUT_SECONDS,
             )
-            response.raise_for_status()
+        except httpx.TimeoutException as e:
+            raise KohaServerError(
+                f"Koha availability request timed out for biblio_id={biblio_id}",
+                status_code=502,
+            ) from e
 
-        except httpx.TimeoutException:
-            logger.warning("Timeout fetching live availability for biblio_id=%s", biblio_id)
-            return None
-
-        except httpx.HTTPStatusError as e:
-            logger.warning(
-                "HTTP %s fetching live availability for biblio_id=%s",
-                e.response.status_code,
-                biblio_id,
-            )
-            return None
-
-        return response.json()
+        return self._checked(response, "availability fetch").json()
 
     async def get_metadata(self, biblio_id: int):
-        """
-        Returns data in MARC format for the given biblio_id. Must be converted
-        to a dict before being stored in the database.
-        """
-        try:
-            response = await self._get(
+        """Return MARC-in-JSON metadata for a biblio."""
+        response = self._checked(
+            await self._get(
                 self.urls.api(KohaEndpoints.BIBLIO, biblio_id=biblio_id),
                 headers={"Accept": "application/marc-in-json"},
-            )
-            response.raise_for_status()
-
-        except httpx.HTTPStatusError as e:
-            logger.warning(
-                "HTTP %s fetching metadata for biblio_id=%s",
-                e.response.status_code,
-                biblio_id,
-            )
-            return None
-
+            ),
+            "metadata fetch",
+        )
         return response.json()
 
     async def checkout(self, patron_id: int, external_id: str, library: str):
         """Check out an item to a patron through Koha."""
-        try:
-            response =  await self._post(
+        response = self._checked(
+            await self._post(
                 self.urls.api(KohaEndpoints.CHECKOUTS),
                 json={
                     "patron_id": patron_id,
@@ -227,23 +194,15 @@ class KohaClient:
                 headers={
                     "x-koha-library": library,
                 },
-            )
-
-            response.raise_for_status()
-        
-        except httpx.HTTPStatusError as e:
-            logger.warning(
-                "HTTP %s Couldn't checkout book with external_id=%s",
-                e.response.status_code,
-                external_id,
-            )
-            return None
-
-        return response.json()
+            ),
+            "checkout",
+        )
+        return response.json() if response.content else {}
 
     async def checkin(self, external_id: str, library: str):
-        try:
-            response =  await self._post(
+        """Check in an item through Koha."""
+        response = self._checked(
+            await self._post(
                 self.urls.api(KohaEndpoints.CHECKINS),
                 json={
                     "external_id": external_id,
@@ -251,19 +210,10 @@ class KohaClient:
                 headers={
                     "x-koha-library": library,
                 },
-            )
-
-            response.raise_for_status()
-        
-        except httpx.HTTPStatusError as e:
-            logger.warning(
-                "HTTP %s Couldn't checkin book with external_id=%s",
-                e.response.status_code,
-                external_id,
-            )
-            return None
-
-        return response.json()
+            ),
+            "checkin",
+        )
+        return response.json() if response.content else {}
 
     async def get_patron_by_userid(self, userid: str) -> list[dict]:
         response = self._checked(

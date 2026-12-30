@@ -131,7 +131,7 @@ class MetadataWorker:
 
     async def process_job(self, *, session: AsyncSession, job: MetadataQueue) -> None:
         response = await self.client.get_metadata(job.biblio_id)
-        if response is None:
+        if not response:
             raise MetadataSchemaError(f"Koha /biblios/{job.biblio_id} returned no usable response")
 
         metadata = marc_parser.parse_marc_to_dict(response)

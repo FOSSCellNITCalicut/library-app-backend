@@ -7,6 +7,12 @@ import pytest
 
 from app.core.config import settings
 from app.integrations.koha.client import KohaClient, KohaServerError
+from app.integrations.koha.errors import (
+    KohaAuthenticationError,
+    KohaConflictError,
+    KohaNotFoundError,
+    KohaPermissionError,
+)
 from app.integrations.koha.urls import absolute_api_url
 
 
@@ -198,3 +204,71 @@ def test_get_items_uses_authenticated_api_namespace(monkeypatch):
 
     assert "/api/v1/items" in fake.paths
     assert "/api/v1/public/items" not in fake.paths
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (401, KohaAuthenticationError),
+        (403, KohaPermissionError),
+        (404, KohaNotFoundError),
+        (409, KohaConflictError),
+        (500, KohaServerError),
+    ],
+)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.get_items(page=1),
+        lambda c: c.get_availability(biblio_id=897),
+        lambda c: c.get_metadata(biblio_id=897),
+        lambda c: c.checkout(patron_id=55, external_id="83885", library="MAIN"),
+        lambda c: c.checkin(external_id="83885", library="MAIN"),
+    ],
+)
+def test_all_methods_raise_structured_errors(monkeypatch, call, status, expected):
+    """Every Koha REST call maps non-2xx responses to the same structured errors."""
+    _use_credentials(monkeypatch)
+    fake = FakeKoha()
+    auth_headers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/oauth/token":
+            return fake.handler(request)
+        auth_headers.append(request.headers.get("authorization"))
+        return httpx.Response(status, json={"error": "Koha error", "error_code": "denied"})
+
+    client = KohaClient()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(expected) as exc_info:
+            _run(call(client))
+        assert exc_info.value.status_code == status
+        assert exc_info.value.error_code == "denied"
+    finally:
+        _run(client.aclose())
+    assert auth_headers
+    assert all(header and header.startswith("Bearer ") for header in auth_headers)
+    if status == 401:
+        assert len(auth_headers) == 2
+    else:
+        assert auth_headers == ["Bearer token-1"]
+
+
+def test_availability_timeout_raises_structured_server_error(monkeypatch):
+    _use_credentials(monkeypatch)
+    fake = FakeKoha()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/oauth/token":
+            return fake.handler(request)
+        raise httpx.ReadTimeout("timed out")
+
+    client = KohaClient()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(KohaServerError) as exc_info:
+            _run(client.get_availability(biblio_id=897))
+        assert exc_info.value.status_code == 502
+    finally:
+        _run(client.aclose())
